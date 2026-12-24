@@ -1,0 +1,38 @@
+{
+  "cluster": "cluster_b",
+  "notes": "Example heterogeneous cluster pool mapping. Edit this file or run `gpu_scheduler.py set-node` to hot-reload node pools without restarting daemons.",
+  "pools": {
+    "pool_a": {
+      "description": "High-version Transformers + Diffusers workloads"
+    },
+    "pool_b": {
+      "description": "Legacy Transformers 4.x workloads without Diffusers"
+    }
+  },
+  "nodes": {
+    "N01": {
+      "pool": "pool_a",
+      "image_group": "tf51_diff027",
+      "tags": ["pool_a", "transformers5", "diffusers"],
+      "notes": "8-GPU node with Transformers 5.1 + Diffusers 0.27"
+    },
+    "N02": {
+      "pool": "pool_a",
+      "image_group": "tf51_diff027",
+      "tags": ["pool_a", "transformers5", "diffusers"],
+      "notes": "8-GPU node with Transformers 5.1 + Diffusers 0.27"
+    },
+    "N03": {
+      "pool": "pool_b",
+      "image_group": "tf457_nodiff",
+      "tags": ["pool_b", "transformers4"],
+      "notes": "8-GPU node with Transformers 4.57, no Diffusers"
+    },
+    "N04": {
+      "pool": "pool_b",
+      "image_group": "tf457_nodiff",
+      "tags": ["pool_b", "transformers4"],
+      "notes": "8-GPU node with Transformers 4.57, no Diffusers"
+    }
+  }
+}

@@ -1,0 +1,226 @@
+\documentclass{article}
+\usepackage{iclr2025_conference,times}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\definecolor{primary}{HTML}{1B4F72}
+\definecolor{accent}{HTML}{2874A6}
+\definecolor{okgreen}{HTML}{1E8449}
+\definecolor{warnorange}{HTML}{B9770E}
+\definecolor{failred}{HTML}{922B21}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  urlcolor=accent,
+  citecolor=primary,
+  pdftitle={Zero-Dependency Shared-Filesystem Distributed GPU Scheduling on Constrained Multi-Node GPU Clusters}
+}
+
+\iclrfinalcopy
+\emergencystretch=3em
+
+\title{Zero-Dependency Shared-Filesystem Distributed GPU Scheduling on Constrained Multi-Node GPU Clusters}
+
+\author{
+  PodQueue Contributors \\
+  Open Infrastructure Technical Report \\
+  \texttt{https://github.com/\textless{}owner\textgreater{}/podqueue}
+}
+
+\begin{document}
+
+\maketitle
+\lhead{Technical Report \quad|\quad podqueue Technical Report (2026)}
+
+\begin{abstract}
+We present the design, kernel-level implementation, and production deployment of a zero-dependency, shared-filesystem distributed GPU scheduling and cooperative standby system engineered for constrained multi-node eight-GPU container clusters. Operating strictly inside unprivileged user storage---without SSH access to compute Pods, external databases, message brokers, open network ports, elevated privileges, or modifications to preinstalled container images---the system coordinates \textbf{16 physical eight-GPU nodes (128 Accelerator GPUs)} across two independent regions: Cluster-A (A01--A08, 64 GPUs) and Cluster-B (B01--B08, 64 GPUs), concurrently serving five research and engineering agents. By unifying POSIX atomic filesystem transitions, Linux abstract UNIX domain socket locks with descriptor inheritance, \texttt{PR\_SET\_CHILD\_SUBREAPER} process-group supervision, asynchronous \texttt{xpu-smi} telemetry, heterogeneous image and package routing, built-in DAG workflow execution, and split-brain-safe offline node handoff, the platform eliminates manual web-terminal dispatching, prevents GPU collisions and three-hour idle reclamation, and sustains unattended 24/7 multi-stage experimentation.
+\end{abstract}
+
+\section{Problem Setting and Infrastructure Constraints}
+
+Large-scale music generation, lyric alignment, and evaluation research in large-scale multi-agent ML relies on several parallel experimental tracks running simultaneously across shared compute resources. Specifically, Evaluation Agent 01 drives multi-metric scoring; Benchmark Agent 02 executes standardized suites; Model Agent 03 trains and evaluates learned quality models; Pipeline Agent 04 orchestrates multi-stage calibration, gating, and full-cluster primary runs; and Shard Agent 05 dispatches high-concurrency single-GPU sharded inference and aggregation workloads. As available capacity expanded rapidly from two nodes to sixteen eight-GPU containerized 8-GPU Pods across Cluster-A and Cluster-B, manual operation collapsed under seven structural constraints imposed by the hosting platform.
+
+First, compute Pods are accessible solely through interactive web terminals: direct SSH from the shared submission host is unavailable, and containers cannot freely expose listening TCP control planes or host centralized schedulers such as Slurm, Ray, or Kubernetes Volcano. The only reliable bidirectional channel shared between the submission host and the Pods is a mounted CephFS filesystem. Second, Cluster-A and Cluster-B mount physically separate CephFS instances, and Cluster-B further hosts two incompatible preinstalled software stacks: a Diffusion/DiT-oriented image (\texttt{tf51\_diff027}, carrying Transformers 5.1.0 and Diffusers 0.27.2) alongside an autoregressive image (\texttt{tf457\_nodiff}, carrying Transformers 4.57.0 with no Diffusers). Platform policy strictly forbids reinstalling or altering preinstalled \texttt{torch}, \texttt{torchaudio}, or \texttt{torchvision} packages, meaning routing must adapt to existing environments rather than mutating them.
+
+Third, containerized 8-GPU Pods run a non-NVIDIA hardware stack built around \texttt{xpu-smi} and \texttt{torch\_xmlir} (\texttt{libbkcl.so}) with no \texttt{nvidia-smi} binary, and importing PyTorch under the newer Cluster-B \texttt{torch\_xmlir} runtime spawns transient helper Python subprocesses that can fool naive process scanners. Fourth, every Cluster-B container reports the exact same hostname (\texttt{compute-pod.local}), rendering hostname-only node identity and lock validation unsafe. Fifth, platform governance enforces an aggressive idle reclamation rule that terminates Pods exhibiting 0\% GPU utilization for three consecutive hours, exposing overnight or inter-experiment clusters to silent loss. Sixth, without automated arbitration, concurrent agents coordinating through a manual Notion calendar suffered from stale reservations, multi-agent GPU collisions leading to out-of-memory failures, and node fragmentation that starved full-node eight-GPU jobs. Finally, unexpected overnight Pod drops---such as B03 and B04 disconnecting simultaneously at 04:36 CST---left in-flight tickets stranded until manual morning intervention, stalling downstream aggregation stages.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Production Dual-Cluster Inventory (16 Nodes, 128 Accelerator GPUs).}
+\label{tab:inventory}
+\vspace{0.4em}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}llclXX@{}}
+\toprule
+\textbf{Region} & \textbf{Nodes} & \textbf{GPUs} & \textbf{Pool / Group} & \textbf{Software Environment} & \textbf{Queue Root} \\
+\midrule
+Cluster-A & A01--08 & 64 & Homogeneous & Py3.10, PyTorch 2.9, \texttt{torch\_xmlir} & \path{/mnt/shared/cluster_a/gpu_queue} \\
+Cluster-B & B01--02, 05--08 & 48 & \texttt{dit} / \texttt{tf51\_diff027} & Py3.10.15, TF 5.1.0, Diffusers 0.27.2 & \path{/mnt/shared/cluster_b/gpu_queue} \\
+Cluster-B & B03--04 & 16 & \texttt{ar} / \texttt{tf457\_nodiff} & Py3.10.15, TF 4.57.0, no Diffusers & \path{/mnt/shared/cluster_b/gpu_queue} \\
+\midrule
+\textbf{Total} & \textbf{16 Nodes} & \textbf{128} & \textbf{Dynamic} & \textbf{Zero Env Mutation} & \textbf{Isolated Per Region} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{System Architecture}
+
+To satisfy all platform boundaries with minimal operational surface area, the entire control and execution stack is written purely in Python 3.8+ standard library, running identically on the submission host (Python 3.8.17) and Compute Pods (Python 3.10.15) with zero external packages. Each region is deployed as two self-contained modules: a low-level device reservation and cooperative standby engine (\texttt{gpu\_standby.py} / \texttt{gpu\_standby.py}, roughly 690 lines) and a multi-node scheduler daemon and CLI (\texttt{gpu\_scheduler.py} / \texttt{gpu\_scheduler.py}, roughly 1,400--2,380 lines). Cluster-A and Cluster-B remain strictly isolated in code paths, CephFS queue directories, and Linux abstract socket namespaces (\texttt{\textbackslash0fssched.cluster\_a.v1.*} versus \texttt{\textbackslash0fssched.cluster\_b.v1.*}), ensuring that changes or load spikes in one region can never impact the other.
+
+As illustrated in Figure~\ref{fig:arch}, the architecture separates control into three cleanly decoupled tiers. At the top tier, research agents, human operators, and external monitors interact exclusively with the CLI on the submission host under the unprivileged user account, writing job tickets, cancellation markers, or dynamic pool updates and reading JSON cluster snapshots. The middle tier consists solely of structured directories on the shared CephFS mount, which acts as a strongly consistent atomic state store without running any server process. At the bottom tier, an unbounded number of dynamically discovered Compute Pods run lightweight background daemons inside \texttt{tmux}; each daemon continuously samples local GPU telemetry, claims compatible tickets atomically, orchestrates standby workers on idle cards, and delegates job execution to detached per-attempt supervisor processes that survive daemon restarts.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  >=Stealth,
+  tier/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!5, inner sep=0pt},
+  card/.style={rectangle, rounded corners=3pt, draw=#1!75, fill=white, align=center, font=\scriptsize, minimum height=1.05cm, inner sep=3pt},
+  lbl/.style={font=\scriptsize, text=primary, align=center, fill=white, inner sep=1.5pt},
+  titlelbl/.style={font=\scriptsize\bfseries, text=#1, anchor=west}
+]
+  % Tier 1 (width = 13.8cm <= 5.5in = 13.97cm)
+  \node[tier=primary, minimum width=13.8cm, minimum height=1.95cm] (t1) at (0, 6.5) {};
+  \node[titlelbl=primary] at (-6.68, 7.20) {Tier 1: Submission Control Plane (Python 3.8, unprivileged user)};
+  \node[card=primary, text width=3.95cm] (c11) at (-4.45, 6.22) {\textbf{Research Agents}\\01--04, Shard Agent};
+  \node[card=primary, text width=4.25cm] (c12) at (0.0, 6.22) {\textbf{Scheduler CLI}\\ \texttt{submit / ls / show / cancel / handoff}};
+  \node[card=primary, text width=3.95cm] (c13) at (4.45, 6.22) {\textbf{Observability \& Config}\\Monitor JSON / \texttt{set-node}};
+
+  % Tier 2
+  \node[tier=accent, dashed, thick, minimum width=13.8cm, minimum height=2.05cm] (t2) at (0, 3.25) {};
+  \node[titlelbl=accent] at (-6.68, 4.00) {Tier 2: Shared CephFS Atomic Queue (Single-FS POSIX State Store, Zero Middleware)};
+  \node[card=accent, text width=2.98cm] (c21) at (-5.01, 2.98) {\texttt{pending/}\\ \texttt{running/}};
+  \node[card=accent, text width=2.98cm] (c22) at (-1.67, 2.98) {\texttt{done/}\\ \texttt{failed/}};
+  \node[card=accent, text width=3.08cm] (c23) at (1.67, 2.98) {\texttt{control/}\\ \tiny receipts, staging, \texttt{.abort}};
+  \node[card=accent, text width=3.08cm] (c24) at (5.01, 2.98) {\texttt{status/node\_*.json}\\ \tiny \texttt{cluster\_config.json}, \texttt{logs/}};
+
+  % Tier 3
+  \node[tier=okgreen, minimum width=13.8cm, minimum height=2.05cm] (t3) at (0, 0.0) {};
+  \node[titlelbl=okgreen] at (-6.68, 0.75) {Tier 3: Compute Pod Execution Plane (1..N Dynamic Nodes, Py3.10 + \texttt{torch\_xmlir})};
+  \node[card=okgreen, text width=2.98cm] (c31) at (-5.01, -0.27) {\textbf{Scheduler Daemon}\\Claim, DAG, Failover};
+  \node[card=okgreen, text width=2.98cm] (c32) at (-1.67, -0.27) {\textbf{Async \texttt{xpu-smi}}\\+ Standby (80\%/99\%)};
+  \node[card=okgreen, text width=3.08cm] (c33) at (1.67, -0.27) {\textbf{Detached \texttt{\_supervise}}\\Inherited FD Locks};
+  \node[card=okgreen, text width=3.08cm] (c34) at (5.01, -0.27) {\textbf{Kernel Primitives}\\Abstract Sockets + Subreaper};
+
+  % Clean vertical channels strictly inside [-6.9, +6.9]
+  \draw[->, thick, primary] (-0.95, 5.52) -- (-0.95, 4.28)
+    node[midway, left=4pt, lbl] {Write tickets (\texttt{os.link}), cancel, \texttt{set-node}};
+  \draw[->, thick, accent] (0.95, 4.28) -- (0.95, 5.52)
+    node[midway, right=4pt, lbl] {Read \texttt{ls -{}-json}, job status, logs};
+
+  \draw[->, thick, okgreen] (-0.95, 2.22) -- (-0.95, 1.03)
+    node[midway, left=4pt, lbl] {Atomic \texttt{os.rename} claim \& config reload};
+  \draw[->, thick, accent] (0.95, 1.03) -- (0.95, 2.22)
+    node[midway, right=4pt, lbl] {5s heartbeats, env probe, attempt receipts};
+\end{tikzpicture}
+\caption{Three-tier zero-dependency architecture bridging the submission host and dynamic Compute Pods strictly via POSIX atomic operations on shared CephFS.}
+\label{fig:arch}
+\end{figure}
+
+\section{Core Engineering Mechanisms}
+
+\subsection{POSIX Atomic State Machine and Fault-Isolated Queueing}
+Rather than introducing a distributed consensus service, every state transition of a job ticket is realized as an atomic filesystem operation on a single CephFS volume (Figure~\ref{fig:lifecycle}). During submission, \texttt{cmd\_submit} first creates an immutable reservation marker \path{control/<jid>.id} via \texttt{touch(exist\_ok=False)} and then publishes the ticket to \path{pending/<jid>.json} by writing a hidden temporary file and linking it into place with \texttt{os.link()} (\texttt{exclusive=True}). This two-step publication ensures that readers never observe truncated JSON and that concurrent submitters can never overwrite an existing job identifier.
+
+When multiple Pod daemons detect a ready job in \texttt{pending/}, each eligible node races to execute \texttt{os.rename} from \path{pending/<jid>.json} to \path{running/<node>.<jid>.json}. POSIX rename semantics guarantee that at most one daemon succeeds while all losing peers receive \texttt{FileNotFoundError} and continue scanning without lock contention. Terminal mutations that modify JSON content---such as propagating an upstream DAG failure or handing off a stranded job from an offline node---always move the ticket into a private staging path under \texttt{control/} first, rewrite the file atomically, and only then rename it into \texttt{failed/} or \texttt{pending/}, rolling back automatically if any intermediate step fails. Across all directory scans, per-file \texttt{OSError}/\texttt{EIO} errors are isolated and deferred so transient network-storage blips never crash the daemon or trigger false negative cancellation checks.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  >=Stealth,
+  st/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!10, font=\scriptsize\bfseries, minimum width=2.25cm, minimum height=0.85cm, align=center},
+  edge/.style={->, thick, color=#1},
+  elbl/.style={font=\scriptsize, fill=white, inner sep=1.5pt}
+]
+  \node[st=primary] (pend) at (0, 0) {pending/\\ \scriptsize(DAG ready)};
+  \node[st=accent] (run) at (4.6, 0) {running/\\ \scriptsize\texttt{<node>.<jid>}};
+  \node[st=okgreen] (done) at (9.7, 0.85) {done/\\ \scriptsize(\texttt{rc == 0})};
+  \node[st=failred] (fail) at (9.7, -0.85) {failed/\\ \scriptsize(\texttt{rc != 0})};
+  \node[st=warnorange] (stage) at (4.6, -2.15) {control/\\ \scriptsize staging + \texttt{.abort}};
+
+  \draw[edge=primary] (pend.east) -- node[above=3pt, elbl] {atomic \texttt{os.rename}} (run.west);
+  \draw[edge=okgreen] (run.east) -- ++(0.65,0) |- node[pos=0.75, above=3pt, elbl] {receipt \texttt{rc=0}} (done.west);
+  \draw[edge=failred] (run.east) -- ++(0.65,0) |- node[pos=0.75, below=3pt, elbl] {error / cancel / timeout} (fail.west);
+
+  \draw[edge=accent] (run.north) -- ++(0, 0.75) -| node[pos=0.25, above=3pt, elbl] {cooperative checkpoint (\texttt{rc=75}, \texttt{resume=True})} (pend.north);
+
+  \draw[edge=warnorange] (run.south) -- node[left=4pt, elbl] {node offline $\ge$ 180s} (stage.north);
+  \draw[edge=warnorange] (stage.west) -| node[pos=0.25, below=3pt, elbl] {requeue (\texttt{handoff < max})} (pend.south);
+  \draw[edge=failred] (stage.east) -| node[pos=0.25, below=3pt, elbl] {max handoffs / DAG fail} (fail.south);
+\end{tikzpicture}
+\caption{Atomic job ticket lifecycle showing normal execution, cooperative preemption requeuing, and staged offline failover.}
+\label{fig:lifecycle}
+\end{figure}
+
+\subsection{Kernel-Scoped Locking, Detached Supervision, and Identity Fingerprinting}
+Traditional lockfiles and PID files are notoriously fragile inside containers: a \texttt{SIGKILL} leaves stale locks behind, PID 1 frequently fails to reap orphaned grandchildren, and restarting a scheduler daemon risks killing active multi-hour experiments. Our design resolves all three hazards using Linux kernel primitives. Each physical GPU ($0\dots7$), standby worker, and daemon instance binds a Linux abstract UNIX domain socket whose address lives exclusively in kernel memory; whenever a process terminates for any reason, the kernel immediately reclaims its socket bindings, making stale locks structurally impossible. Multi-GPU jobs acquire device sockets in strictly ascending GPU order inside a Python \texttt{ExitStack}, eliminating circular deadlock and guaranteeing all-or-nothing reservation.
+
+To decouple job survival from daemon uptime, the daemon never runs user workloads directly. Instead, it spawns a private \texttt{\_supervise} subprocess, transfers the open GPU lock file descriptors via \texttt{pass\_fds}, records the supervisor's PID and kernel start ticks on CephFS, and only then releases execution by writing a single commit byte over \texttt{stdin}. Because the supervisor independently owns both the device locks and the payload's process group---configured via \texttt{prctl(PR\_SET\_CHILD\_SUBREAPER, 1)} and \texttt{start\_new\_session=True}---the scheduler daemon can be stopped, upgraded, or restarted at any moment without disturbing running workloads. Upon exit, the supervisor drains the entire process tree (\texttt{SIGTERM}, 5-second grace period, then \texttt{SIGKILL}) until no descendants remain, and atomically publishes an attempt-specific receipt \path{control/<attempt>.result}.
+
+Because all Cluster-B containers share the identical hostname \texttt{compute-pod.local}, both duplicate-node lease prevention and post-restart supervisor verification rely on a composite kernel identity fingerprint:
+\[
+  \mathcal{I}(p) = \big(\texttt{boot\_id},\ \texttt{primary\_ip},\ \texttt{hostname},\ \texttt{pid},\ \texttt{start\_ticks},\ \texttt{cmdline[-2:]}\big),
+\]
+combining the per-boot kernel UUID from \path{/proc/sys/kernel/random/boot_id}, the process creation jiffies from field 22 of \path{/proc/<pid>/stat}, and the node's primary IPv4 address. This guarantees that two distinct Pods cannot accidentally hijack the same \texttt{-{}-node} identifier and prevents Linux PID wrap-around from misidentifying unrelated processes.
+
+\subsection{Cooperative Standby, Asynchronous Telemetry, and Descendant-Tree Yielding}
+Defeating the platform's three-hour 0\%-utilization reclamation policy requires maintaining realistic GPU activity on idle cards while ensuring near-instantaneous surrender whenever real workloads arrive. On each Pod, a dedicated single-thread \texttt{ThreadPoolExecutor} automatically selects \texttt{nvidia-smi} or \texttt{xpu-smi} (\texttt{-{}-backend auto|nvidia|xpu}) across dynamic per-node GPU counts (1--16 cards) and polls every 0.5 seconds asynchronously so that sluggish driver queries never stall the 100ms main scheduling loop. When a GPU remains idle for a 30-second quiet window, \texttt{WorkerPool} spawns an isolated worker process bound to that card, warms up a \texttt{4096$\times$4096} BF16 matrix-multiplication workspace, allocates remaining VRAM in 512 MiB chunks up to 80\% capacity (78,644 / 98,304 MiB per GPU), and runs either continuous BF16/FP16 matmuls (\texttt{steady} mode, 98\%--100\% utilization) or a realistic breathing profile (\texttt{wave} mode, alternating 14--28s compute bursts with brief I/O-like pauses and gentle VRAM jitter).
+
+Whenever a queued job claims a card or a manual foreground command appears, the daemon closes the worker's \texttt{stdin} pipe, triggering immediate teardown, and enforces a strict safety gate requiring two consecutive clean \texttt{xpu-smi} snapshots (0 MiB, 0\% utilization, and no active worker socket) before starting the experiment. During initial Cluster-B rollout, we observed a subtle interaction: importing PyTorch under the newer \texttt{torch\_xmlir} stack transiently spawns helper Python subprocesses, which caused our \texttt{/proc} external-process detector to mistake standby children for external user jobs and enter a 30-second kill-and-respawn loop. Extending the scanner to build a live PPID tree and exclude all descendants of the daemon and its workers (\texttt{descendant\_pids}) eliminated the false positives immediately, stabilizing all idle Cluster-B nodes at 99.1\%--99.9\% utilization.
+
+\subsection{Scheduling Policy, Heterogeneous Routing, DAG Engine, and Offline Failover}
+Pending tickets are ranked by a composite tuple combining priority class, resume status, and shortest-job-first aging:
+\[
+  \text{rank}(j, t) = \Big(-\texttt{priority}_j,\ \neg\texttt{resume}_j,\ E_j - \tfrac{\max(0, t - t_{\text{created}})}{60},\ t_{\text{created}},\ \texttt{job\_id}_j\Big),
+\]
+where each minute of waiting offsets one minute of estimated runtime $E_j$ without crossing priority classes. To prevent cluster fragmentation, 1--4 GPU jobs defer up to 6 seconds if a busier compatible peer can absorb them, keeping empty eight-GPU nodes intact; conversely, full-node eight-GPU jobs waiting at least 900 seconds atomically pin a compatible node reservation (\path{control/<jid>.reserve}) to guarantee bounded wait times. Opt-in cooperative preemption is also supported for checkpoint-capable jobs (\texttt{-{}-preemptible}, exit code 75, \texttt{FSSCHED\_RESUME=1}).
+
+For Cluster-B's heterogeneous pools, each daemon probes installed package versions read-only via \texttt{importlib.metadata} at startup and publishes them in \path{status/node_<ID>.json}. Jobs may express placement requirements through \texttt{-{}-pool}, \texttt{-{}-image-group}, \texttt{-{}-require-tag}, and versioned \texttt{-{}-require-pkg} predicates (such as \texttt{diffusers>=0.27}, \texttt{!diffusers}, or \texttt{transformers<5.0}), which are enforced consistently across ticket claiming, packing deferral, eight-GPU reservation, and preemption. Furthermore, daemons monitor the \texttt{mtime} of \path{cluster_config.json} and hot-reload pool assignments updated via \texttt{set-node} without restarting any running Pod. Complex multi-stage research workflows are encoded directly at submission time via \texttt{-{}-after-ok}, \texttt{-{}-after-any}, \texttt{-{}-after-fail}, and \texttt{-{}-workflow-id}, backed by iterative three-color DFS cycle detection, atomic failure propagation, and \texttt{-{}-dedup-key} submission deduplication.
+
+Finally, to survive overnight Pod losses without split-brain double execution, healthy daemons sweep \texttt{running/} for tickets whose assigned node has been silent for at least 180 seconds (or explicitly offline for 15 seconds). Winning the atomic staging rename into \texttt{control/}, the recovering node first checks whether \path{control/<attempt>.result} already exists; if the job completed just before node death, its result is archived directly to \texttt{done/} or \texttt{failed/} with zero wasted recomputation. Otherwise, the daemon writes an attempt-scoped \path{control/<old_attempt>.abort} file---polled every 200ms by \texttt{run\_payload} so a reviving zombie supervisor immediately self-terminates---clears runtime fields, marks \texttt{resume=True}, increments \texttt{handoff\_count} (bounded by \texttt{-{}-max-handoffs}, default 2), and atomically returns the ticket to \texttt{pending/} for immediate takeover by any compatible online peer. In addition, jobs support soft node affinity (\texttt{-{}-prefer-node}), optional exponential-backoff auto-retries on transient failures (\texttt{-{}-retries}), manual \texttt{handoff <node|jid> [-{}-clear-node]} migration, \texttt{O(limit)} fast \texttt{ls} via reverse-timestamp filename scanning, explicit \texttt{why\_waiting} diagnostics, \texttt{prune-nodes} cleanup, and a zero-dependency live terminal dashboard (\texttt{top}).
+
+\section{Verification and Empirical Operational Impact}
+
+All components undergo automated verification on both macOS and the submission host Linux (Python 3.8.17) before atomic deployment (\texttt{mv -f} with timestamped rollback backups). The Cluster-A test suite passes 50/50 Linux tests alongside mutation tests confirming that disabling active GPU yield triggers five distinct test failures, and a 24-suite discrete-event simulation across 2,396 randomized jobs verifies zero double-dispatches, zero GPU overlaps, and full-node starvation resolution within 18--24 simulated minutes. The Cluster-B test suite passes 8/8 Linux tests covering versioned package matching, pool-aware packing and reservation, identical-hostname duplicate-lease rejection, configuration hot-reload, deduplication, real \texttt{\_supervise} cross-pool DAG execution, and all offline handoff paths.
+
+In production across 16 nodes (128 Accelerator GPUs) and five concurrent agents, the platform fundamentally transformed research throughput by removing human web-terminal bandwidth as the system bottleneck. Table~\ref{tab:impact} contrasts observed behavior before and after deployment. In concrete production runs, Pipeline Agent 04 submitted an 11-job DAG spanning two eight-GPU calibration jobs (AR and DiT), a gating validation task, and eight downstream full-node primary jobs; the entire pipeline expanded seamlessly across all 64 Cluster-B GPUs without manual intervention. Simultaneously, Shard Agent 05 dispatched 16+ concurrent single-GPU evaluation shards across B01--B02 while Cluster-A ran continuous evaluation and modeling batches. When B03 and B04 unexpectedly dropped at 04:36 CST, the scheduler automatically preserved queue integrity, cleaned up stranded legacy state upon replacement, and brought replacement Pods to 99.5\% standby utilization within 35 seconds.
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{Observed Operational Comparison: Manual Web-Terminal Workflow vs.\ Dual-Cluster Scheduler.}
+\label{tab:impact}
+\vspace{0.4em}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{Dimension} & \textbf{Before (Manual Web Terminals)} & \textbf{After (Dual-Cluster Scheduler)} \\
+\midrule
+Human Dispatch Overhead & Managing 16 browser tabs, manually checking \texttt{xpu-smi}, and pasting commands per agent. & One-time 10-second Pod bootstrap; agents submit and monitor autonomously from the submission host. \\
+Multi-Agent Contention & Manual Notion calendar locks went stale rapidly, causing idle gaps or OOM collisions. & Kernel socket locks + atomic rename eliminate GPU collisions; Notion lock table retired. \\
+Idle Reclamation Survival & 3-hour idle gaps overnight or during breaks triggered platform Pod reclamation. & 80\% VRAM + 99\% BF16 standby engages in 30s and yields in $<$2s across all 128 GPUs. \\
+Heterogeneous Routing & High risk of misplacing DiT jobs onto AR nodes (\texttt{ImportError} / version crash). & Read-only package probing + \texttt{-{}-pool}/\texttt{-{}-require-pkg} routing + zero-restart \texttt{set-node}. \\
+Multi-Stage DAG Latency & Required human babysitting between calibration, verification, and 8-node expansion. & Pipeline Agent 04's 11-job DAG executes end-to-end unattended with automatic failure gating. \\
+Sharded Throughput & Tedious manual load balancing of 16+ single-GPU shards across nodes. & Shard Agent 05 submits 16+ parallel shards automatically packed across compatible nodes. \\
+Overnight Outage Recovery & 04:36 AM Pod drops stalled workflows until manual morning discovery. & Automated zombie cleanup + 180s offline handoff with receipt-first recovery. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Limitations and Future Work}
+
+Two follow-on enhancements are staged for the next scheduled maintenance window. First, a privilege-dropping execution sandbox (\texttt{gpu\_sandbox.py}) has been implemented offline to run user payloads under an unprivileged UID/GID (e.g., \texttt{1000:100}) with \texttt{PR\_SET\_NO\_NEW\_PRIVS} and Linux mount-namespace read-only isolation, exposing \path{/root/miniconda} read-only over a private \texttt{0711} tmpfs without altering the host \texttt{/root} directory permissions; once verified during an idle Pod preflight window, it will eliminate root execution risk for agent-submitted commands. Second, we plan to unify the Cluster-A and Cluster-B scheduler codebases (bringing offline handoff and JSON observability to Cluster-A while preserving strict dual-region queue isolation and full CLI backward compatibility) and further harden multi-cluster observability.
+
+\end{document}

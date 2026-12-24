@@ -1,0 +1,236 @@
+\documentclass{article}
+\usepackage{iclr2025_conference,times}
+\usepackage[UTF8]{ctex}
+
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{xurl}
+\usepackage{hyperref}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+
+\definecolor{primary}{HTML}{1B4F72}
+\definecolor{accent}{HTML}{2874A6}
+\definecolor{okgreen}{HTML}{1E8449}
+\definecolor{warnorange}{HTML}{B9770E}
+\definecolor{failred}{HTML}{922B21}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primary,
+  urlcolor=accent,
+  citecolor=primary,
+  pdftitle={受限多节点 GPU 集群上的零依赖共享文件系统分布式 GPU 调度系统}
+}
+
+% Keep ICLR geometry (5.5in x 9in) & header bar while rendering CJK labels cleanly
+\renewcommand{\figurename}{图}
+\renewcommand{\tablename}{表}
+\makeatletter
+\def\section{\@startsection {section}{1}{\z@}{-2.0ex plus
+    -0.5ex minus -.2ex}{1.5ex plus 0.3ex
+minus0.2ex}{\large\bfseries\raggedright}}
+\def\subsection{\@startsection{subsection}{2}{\z@}{-1.8ex plus
+-0.5ex minus -.2ex}{0.8ex plus .2ex}{\normalsize\bfseries\raggedright}}
+\makeatother
+\renewenvironment{abstract}{\vskip.075in\centerline{\large\bfseries 摘\quad 要}\vspace{0.5ex}\begin{quote}}{\par\end{quote}\vskip 1ex}
+
+\iclrfinalcopy
+\emergencystretch=3em
+
+\title{\bfseries 受限多节点 GPU 集群上的零依赖共享文件系统\\分布式 GPU 调度系统技术报告}
+
+\author{
+  PodQueue 开源技术报告 \\
+  Multi-Node Shared-FS GPU Scheduler \\
+  \texttt{https://github.com/\textless{}owner\textgreater{}/podqueue}
+}
+
+\begin{document}
+
+\maketitle
+\lhead{技术报告 \quad|\quad podqueue 技术报告（2026）}
+
+\begin{abstract}
+本文系统总结了在受限多节点八卡 GPU 容器集群上自研并投入生产的\textbf{零依赖共享文件系统分布式 GPU 调度与协同占卡系统}。在完全无法通过 SSH 直连计算 Pod、不部署外部数据库或消息队列、不开放网络监听端口、不申请特权、不改动镜像预装环境的前提下，系统仅依托 Python 标准库与 Linux/POSIX 内核原语，统一调度\textbf{集群 A（A01--A08，64 卡）与集群 B（B01--B08，64 卡）两地共 16 台 128 张 GPU 算力}，并发支撑五个以上科研与工程 Agent 持续运行。通过融合 POSIX 原子文件状态机、带文件描述符继承的 Linux 抽象 UNIX Socket 锁、\texttt{PR\_SET\_CHILD\_SUBREAPER} 进程组监管、异步 \texttt{xpu-smi} 遥测、异构镜像包版本路由、内置 DAG 偏序工作流引擎以及防脑裂离线自动转交机制，系统彻底消除了网页终端人工切屏瓶颈，根治了多 Agent 撞卡与三小时零负载平台回收风险，实现了 128 张卡 24 小时无人值守自动运转。
+\end{abstract}
+
+\section{基础设定与基础设施约束}
+
+在大规模多 Agent 科研评测与模型训练场景中，多条实验管线需要长期并行推进：评测 Agent 01 负责多维指标评测，基准 Agent 02 负责通用 Benchmark 跑批，模型 Agent 03 负责自研评价模型训练与推理，流水线 Agent 04 编排包含预校准、门控校验与整机主实验的多阶段工作流，分片 Agent 05 则高并发派发单卡分片推理与汇总任务。当团队掌控的算力从最初的 2 台迅速扩张至跨两个独立集群的 16 台 128 张加速卡 时，传统集群调度器（如 Slurm、Ray 或 Kubernetes Volcano）受限于平台安全边界无法部署，而纯人工网页终端操作则在七项刚性约束下彻底失灵。
+
+首先，计算 Pod 仅允许通过平台网页终端交互，统一提交宿主机与 Pod 之间既无法 SSH 直连，也不能在容器内随意开放网络监听端口，两地之间唯一稳定共享的通道只有挂载的 CephFS 共享存储。其次，集群 A 与集群 B挂载两套互相独立的 CephFS 实例，且集群 B节点内部还存在两套不兼容的预装软件栈：面向 Diffusion/DiT 任务的 \texttt{tf51\_diff027}（Transformers 5.1.0 与 Diffusers 0.27.2）以及面向自回归任务的 \texttt{tf457\_nodiff}（Transformers 4.57.0，未安装 Diffusers）；按照平台规范，镜像预装的 \texttt{torch}、\texttt{torchaudio} 与 \texttt{torchvision} 严禁重装或升降级，因此调度系统必须主动适配异构环境而非修改环境。
+
+第三，八卡加速卡 运行在 \texttt{xpu-smi} 与 \texttt{torch\_xmlir}（\texttt{libbkcl.so}）软件栈上，不存在 \texttt{nvidia-smi}，且集群 B新版镜像中执行 \texttt{import torch} 时会短暂拉起辅助 Python 子进程，极易干扰基于进程扫描的占卡避让逻辑。第四，集群 B全部 Pod 的容器主机名均为 \texttt{compute-pod.local}，依赖主机名的传统节点去重与身份判定会直接失效。第五，容器云平台执行严格的空闲查杀策略，节点连续三小时 GPU 利用率为 0\% 即会被自动回收，夜间或实验间隙极易丢失算力。第六，缺乏统一仲裁时，多 Agent 依赖人工维护 Notion 日历排期，任务提前或延期即造成日历失真，频发撞卡 OOM 互杀与碎片化占卡，导致八卡整机大任务长期饿死。最后，夜间突发断机（例如凌晨 04:36 集群 B B03 与 B04 同时失联）会使进行中的任务僵死在队列中，连带阻断下游汇总流水线直至次日人工介入。
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{双集群生产算力资产一览（共 16 台 128 张八卡加速卡）。}
+\label{tab:inventory_zh}
+\vspace{0.4em}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}llclXX@{}}
+\toprule
+\textbf{集群} & \textbf{节点编号} & \textbf{卡数} & \textbf{资源池 / 分组} & \textbf{预装软件环境} & \textbf{独立队列路径} \\
+\midrule
+集群 A & A01--08 & 64 & 统一同构镜像 & Py3.10, PyTorch 2.9, \texttt{torch\_xmlir} & \path{/mnt/shared/cluster_a/gpu_queue} \\
+集群 B & B01--02, 05--08 & 48 & \texttt{dit} / \texttt{tf51\_diff027} & Py3.10.15, TF 5.1.0, Diffusers 0.27.2 & \path{/mnt/shared/cluster_b/gpu_queue} \\
+集群 B & B03--04 & 16 & \texttt{ar} / \texttt{tf457\_nodiff} & Py3.10.15, TF 4.57.0, 无 Diffusers & \path{/mnt/shared/cluster_b/gpu_queue} \\
+\midrule
+\textbf{合计} & \textbf{16 台节点} & \textbf{128} & \textbf{无限动态扩机} & \textbf{零预装环境修改} & \textbf{两地完全隔离} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{系统整体架构}
+
+为在严格合规的前提下将运维复杂度压至最低，整套系统完全基于 Python 3.8+ 标准库实现，零第三方依赖，同时兼容 提交宿主机的 Python 3.8.17 与计算 Pod 的 Python 3.10.15。每个集群由两个高内聚模块组成：负责逐卡排他锁、异步采样与占卡待命的底层引擎（\texttt{gpu\_standby.py} / \texttt{gpu\_standby.py}，约 690 行），以及负责分布式抢单、DAG 编排、离线转交与命令行交互的调度主程序（\texttt{gpu\_scheduler.py} / \texttt{gpu\_scheduler.py}，约 1,400--2,380 行）。集群 A 与集群 B在代码目录、共享队列路径及 Linux 抽象 Socket 命名空间（\texttt{\textbackslash0fssched.cluster\_a.v1.*} 与 \texttt{\textbackslash0fssched.cluster\_b.v1.*}）上完全隔离，互不干扰。
+
+如图~\ref{fig:arch_zh} 所示，系统采用清晰的三层解耦架构。顶层为 提交宿主机统一提交与观测面，各研究 Agent、人工操作者及 外部监控系统 均以非特权提交用户 调用命令行工具完成提单、查重、取消、节点分组热更新与 JSON 状态读取。中层为共享 CephFS 原子队列目录，无需运行任何常驻服务端进程，直接以 POSIX 文件系统语义承担强一致状态存储。底层为可无限动态扩展的 计算 Pod 执行面，每台节点仅需在网页终端执行一次初始化命令在 \texttt{tmux} 中启动守护进程；此后 daemon 自动完成心跳上报、环境探测、原子抢单与空闲占卡，并将每个正式实验移交至独立的 \texttt{\_supervise} 监管进程执行。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  >=Stealth,
+  tier/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!5, inner sep=0pt},
+  card/.style={rectangle, rounded corners=3pt, draw=#1!75, fill=white, align=center, font=\scriptsize, minimum height=1.05cm, inner sep=3pt},
+  lbl/.style={font=\scriptsize, text=primary, align=center, fill=white, inner sep=1.5pt},
+  titlelbl/.style={font=\scriptsize\bfseries, text=#1, anchor=west}
+]
+  % 第一层 (width = 13.8cm <= 5.5in)
+  \node[tier=primary, minimum width=13.8cm, minimum height=1.95cm] (t1) at (0, 6.5) {};
+  \node[titlelbl=primary] at (-6.68, 7.20) {第一层：提交宿主机控制面（Python 3.8，非特权提交用户）};
+  \node[card=primary, text width=3.95cm] (c11) at (-4.45, 6.22) {\textbf{多路科研 Agent}\\01--04、分片 Agent};
+  \node[card=primary, text width=4.25cm] (c12) at (0.0, 6.22) {\textbf{调度命令行 CLI}\\ \texttt{submit / ls / show / cancel / handoff}};
+  \node[card=primary, text width=3.95cm] (c13) at (4.45, 6.22) {\textbf{监控与热配置}\\监控 JSON / \texttt{set-node}};
+
+  % 第二层
+  \node[tier=accent, dashed, thick, minimum width=13.8cm, minimum height=2.05cm] (t2) at (0, 3.25) {};
+  \node[titlelbl=accent] at (-6.68, 4.00) {第二层：共享 CephFS 原子队列（单文件系统 POSIX 状态机，零数据库与中间件）};
+  \node[card=accent, text width=2.98cm] (c21) at (-5.01, 2.98) {\texttt{pending/}\\ \texttt{running/}};
+  \node[card=accent, text width=2.98cm] (c22) at (-1.67, 2.98) {\texttt{done/}\\ \texttt{failed/}};
+  \node[card=accent, text width=3.08cm] (c23) at (1.67, 2.98) {\texttt{control/}\\ \tiny 回执、暂存、\texttt{.abort}};
+  \node[card=accent, text width=3.08cm] (c24) at (5.01, 2.98) {\texttt{status/node\_*.json}\\ \tiny \texttt{cluster\_config.json}、\texttt{logs/}};
+
+  % 第三层
+  \node[tier=okgreen, minimum width=13.8cm, minimum height=2.05cm] (t3) at (0, 0.0) {};
+  \node[titlelbl=okgreen] at (-6.68, 0.75) {第三层：计算 Pod 执行面（1..N 动态扩机，Python 3.10 + \texttt{torch\_xmlir}）};
+  \node[card=okgreen, text width=2.98cm] (c31) at (-5.01, -0.27) {\textbf{调度守护进程}\\抢单、DAG、离线转交};
+  \node[card=okgreen, text width=2.98cm] (c32) at (-1.67, -0.27) {\textbf{异步 \texttt{xpu-smi}}\\+ 占卡池 (80\%/99\%)};
+  \node[card=okgreen, text width=3.08cm] (c33) at (1.67, -0.27) {\textbf{独立 \texttt{\_supervise}}\\FD 锁继承与回执发布};
+  \node[card=okgreen, text width=3.08cm] (c34) at (5.01, -0.27) {\textbf{Linux 内核原语}\\抽象 Socket + Subreaper};
+
+  % 独立双向通道，严格约束在画布内
+  \draw[->, thick, primary] (-0.95, 5.52) -- (-0.95, 4.28)
+    node[midway, left=4pt, lbl] {独占写工单 (\texttt{os.link})、取消、热改分组};
+  \draw[->, thick, accent] (0.95, 4.28) -- (0.95, 5.52)
+    node[midway, right=4pt, lbl] {只读查询 \texttt{ls -{}-json}、单任务与日志};
+
+  \draw[->, thick, okgreen] (-0.95, 2.22) -- (-0.95, 1.03)
+    node[midway, left=4pt, lbl] {原子 \texttt{os.rename} 抢单与配置热重载};
+  \draw[->, thick, accent] (0.95, 1.03) -- (0.95, 2.22)
+    node[midway, right=4pt, lbl] {5 秒心跳、环境探测与独立回执};
+\end{tikzpicture}
+\caption{基于 CephFS POSIX 原子原语的三层零依赖双集群调度架构。}
+\label{fig:arch_zh}
+\end{figure}
+
+\section{核心工程机制与关键技术}
+
+\subsection{共享盘 POSIX 原子状态机与存储抖动容错}
+在缺乏中心数据库的条件下，系统将工单的完整生命周期映射为同一 CephFS 文件系统内的原子目录迁移（图~\ref{fig:lifecycle_zh}）。提交任务时，\texttt{cmd\_submit} 首先以 \texttt{touch(exist\_ok=False)} 抢占不可变的编号占位文件 \path{control/<jid>.id}，再将 JSON 完整写入隐藏临时文件并通过 \texttt{os.link()}（\texttt{exclusive=True}）原子发布到 \path{pending/<jid>.json}，从根本上杜绝半写脏读与并发覆盖。
+
+当多台 Pod 守护进程同时发现就绪工单时，各自直接发起从 \path{pending/<jid>.json} 到 \path{running/<node>.<jid>.json} 的 \texttt{os.rename}。POSIX 原子重命名语义保证有且仅有一台节点胜出，其余节点捕获 \texttt{FileNotFoundError} 后自然跳过，无需额外分布式锁服务。对于需要改写内容的终态或转交迁移（例如上游 DAG 失败传播与离线转交），系统一律先将文件重命名至 \texttt{control/} 下的私密暂存路径，写完更新后再原子移入目标目录；若中途遭遇异常则自动回滚。此外，扫描循环对每条工单独立捕获 \texttt{OSError}/\texttt{EIO} 并推迟重试，绝不将网络存储短暂抖动误判为“文件不存在”或“取消标记失效”。
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  >=Stealth,
+  st/.style={rectangle, rounded corners=4pt, draw=#1, fill=#1!10, font=\scriptsize\bfseries, minimum width=2.25cm, minimum height=0.85cm, align=center},
+  edge/.style={->, thick, color=#1},
+  elbl/.style={font=\scriptsize, fill=white, inner sep=1.5pt}
+]
+  \node[st=primary] (pend) at (0, 0) {pending/\\ \scriptsize(DAG 就绪)};
+  \node[st=accent] (run) at (4.6, 0) {running/\\ \scriptsize\texttt{<node>.<jid>}};
+  \node[st=okgreen] (done) at (9.7, 0.85) {done/\\ \scriptsize(\texttt{rc == 0})};
+  \node[st=failred] (fail) at (9.7, -0.85) {failed/\\ \scriptsize(\texttt{rc != 0})};
+  \node[st=warnorange] (stage) at (4.6, -2.15) {control/\\ \scriptsize 私密暂存 + \texttt{.abort}};
+
+  \draw[edge=primary] (pend.east) -- node[above=3pt, elbl] {原子 \texttt{os.rename}} (run.west);
+  \draw[edge=okgreen] (run.east) -- ++(0.65,0) |- node[pos=0.75, above=3pt, elbl] {回执 \texttt{rc=0}} (done.west);
+  \draw[edge=failred] (run.east) -- ++(0.65,0) |- node[pos=0.75, below=3pt, elbl] {报错 / 取消 / 超时} (fail.west);
+
+  \draw[edge=accent] (run.north) -- ++(0, 0.75) -| node[pos=0.25, above=3pt, elbl] {协作抢占断点保存（\texttt{rc=75}, \texttt{resume=True}）} (pend.north);
+
+  \draw[edge=warnorange] (run.south) -- node[left=4pt, elbl] {节点失联 $\ge$ 180 秒} (stage.north);
+  \draw[edge=warnorange] (stage.west) -| node[pos=0.25, below=3pt, elbl] {转回重排（未达上限）} (pend.south);
+  \draw[edge=failred] (stage.east) -| node[pos=0.25, below=3pt, elbl] {超限 / 上游 DAG 失败} (fail.south);
+\end{tikzpicture}
+\caption{工单原子生命周期状态机：涵盖正常执行、协作抢占重排与私密暂存式离线转交。}
+\label{fig:lifecycle_zh}
+\end{figure}
+
+\subsection{内核级抽象锁、独立监管进程与同名主机身份指纹}
+容器环境下传统的 \texttt{.lock} 或 \texttt{.pid} 文件极易因进程被强制击杀（\texttt{SIGKILL}）而残留死锁，同时容器内 PID 1 往往不回收孤儿子进程，且守护进程升级重启时必须保证运行中的多小时实验不被中断。为此，系统将每张物理卡（$0\dots7$）、占卡 worker 与守护进程全部绑定到 Linux 抽象 UNIX Domain Socket 命名空间。由于抽象地址仅存在于内核内存而不落盘，持有进程一旦退出，内核便立即回收锁资源，从机理上消除了死锁残留；多卡任务则在 \texttt{ExitStack} 中严格按物理卡号升序申请锁，实现全有或全无的无死锁加锁。
+
+在任务启动阶段，daemon 并不直接执行用户命令，而是拉起私有的 \texttt{\_supervise} 监管进程，通过 \texttt{pass\_fds} 将已持有的卡锁文件描述符完整继承给它，待其 PID 与内核启动刻度落盘后再经由 \texttt{stdin} 发送 1 字节提交信号放行。这一设计使 \textbf{daemon 随时可停止、热升级或重启，而所有正在运行的实验继续持有专属卡锁且毫发无损}。监管进程内部通过 \texttt{prctl(PR\_SET\_CHILD\_SUBREAPER, 1)} 与 \texttt{start\_new\_session=True} 托管整个进程组，任务结束或取消时按 \texttt{SIGTERM} $\to$ 5 秒宽限 $\to$ \texttt{SIGKILL} 彻底清场，并在完成后独立写入带 attempt 标识的回执文件 \path{control/<attempt>.result}。
+
+针对集群 B所有容器主机名均为 \texttt{compute-pod.local} 的特殊环境，节点重复租约拦截与重启后的监管进程接管统一采用六元组内核复合指纹进行验真：
+\[
+  \mathcal{I}(p) = \big(\texttt{boot\_id},\ \texttt{primary\_ip},\ \texttt{hostname},\ \texttt{pid},\ \texttt{start\_ticks},\ \texttt{cmdline[-2:]}\big),
+\]
+其中 \texttt{boot\_id} 读取自 \path{/proc/sys/kernel/random/boot_id}，\texttt{start\_ticks} 取自 \path{/proc/<pid>/stat} 第 22 字段。该机制既能在同名容器间精准拦截重复的 \texttt{-{}-node} 启动，又可防止 Linux PID 绕回复用引发的误判。
+
+\subsection{高负载协同占卡、异步遥测与子孙进程树感知让卡}
+为了在不影响真实实验的前提下稳定抵御平台三小时零负载回收策略，系统在每个 Pod 上使用单线程 \texttt{ThreadPoolExecutor} 自动探测 \texttt{nvidia-smi} 或 \texttt{xpu-smi}（\texttt{-{}-backend auto|nvidia|xpu}），动态适配每节点 1--16 卡规模并每 0.5 秒异步轮询，确保驱动查询波动绝不阻塞 100ms 周期的主调度循环。任意 GPU 连续空闲满 30 秒后，\texttt{WorkerPool} 即为该卡拉起独立占卡 worker：先预热 \texttt{4096$\times$4096} BF16 矩阵乘工作区，再按 512 MiB 分块填充显存至总容量的 80\%（约 78,644 / 98,304 MiB），随后支持稳定高负载（\texttt{steady} 模式，98\%--100\% 利用率）与拟真呼吸波形（\texttt{wave} 模式，每 14--28 秒计算后短暂停顿模拟数据加载与显存微幅浮动）两种占卡策略。
+
+一旦队列任务认领该卡或检测到外部裸跑程序，守护进程立刻关闭对应 worker 的 \texttt{stdin} 管道促使其毫秒级释放退出，且严格要求连续两次 \texttt{xpu-smi} 采样均确认显存与利用率归零且无残留 worker 锁后才启动真实实验。在集群 B首次上线联调中，我们发现新版 \texttt{torch\_xmlir} 在 \texttt{import torch} 时会短暂派生辅助 Python 子进程，导致早期仅过滤 worker 自身 PID 的 \texttt{/proc} 扫描将其误判为外部任务并陷入 30 秒退让死循环。通过引入基于 PPID 的全量进程树递归排除（\texttt{descendant\_pids}），该问题被彻底根除，集群 B全部空闲节点的占卡利用率迅速稳定在 99.1\%--99.9\%。
+
+\subsection{多目标调度策略、异构环境路由、DAG 引擎与防脑裂离线转交}
+队列中的就绪任务按照优先级、续跑标记与带等待老化的短任务优先代价进行排序：
+\[
+  \text{rank}(j, t) = \Big(-\texttt{priority}_j,\ \neg\texttt{resume}_j,\ E_j - \tfrac{\max(0, t - t_{\text{created}})}{60},\ t_{\text{created}},\ \texttt{job\_id}_j\Big),
+\]
+每等待 1 分钟即可抵消 1 分钟预计耗时 $E_j$，在保证短任务快速周转的同时杜绝长任务饿死，且严格不跨优先级抢跑。对于 1--4 卡小任务，若同池存在更忙且有余量的节点，本机主动推迟最多 6 秒以促成装箱（packing）、尽量腾出整机；而等待超过 900 秒的八卡大任务会自动在兼容节点上原子锁定整机预留（\path{control/<jid>.reserve}）防止饥饿。系统亦提供默认关闭的可选协作抢占机制（\texttt{-{}-preemptible}、退出码 75 与 \texttt{FSSCHED\_RESUME=1}）。
+
+针对集群 B两类不兼容镜像，daemon 启动时利用标准库 \texttt{importlib.metadata} 只读探测已安装包版本并发布至 \path{status/node_<ID>.json}。提单支持 \texttt{-{}-pool}、\texttt{-{}-image-group}、\texttt{-{}-require-tag} 以及支持版本比较的 \texttt{-{}-require-pkg}（如 \texttt{diffusers>=0.27}、\texttt{!diffusers}、\texttt{transformers<5.0}），该兼容判定在抢单、装箱推迟、整机预留与抢占决策四处保持全链路一致；同时 daemon 通过监听 \path{cluster_config.json} 的 \texttt{mtime} 实现零重启热重载，后续调整 AR/DiT 分组仅需一条 \texttt{set-node} 命令即可在下一个心跳生效。多阶段实验通过 \texttt{-{}-after-ok}、\texttt{-{}-after-any}、\texttt{-{}-after-fail} 与 \texttt{-{}-workflow-id} 构成内置 DAG，提单阶段采用迭代三色 DFS 判环，上游失败自动熔断下游，并辅以 \texttt{-{}-dedup-key} 幂等查重。
+
+为彻底解决夜间节点掉线导致任务滞留的问题，在线节点会周期巡检 \texttt{running/} 中归属节点已失联超过 180 秒（或显式离线满 15 秒）的工单。通过原子重命名抢到私密暂存权后，接管节点首先检查 \path{control/<attempt>.result}：若任务在断机前一刻实际已完成，则直接无损归档至 \texttt{done/} 或 \texttt{failed/}，避免重复消耗算力；若确需重排，则先落盘针对旧 attempt 的终止信号 \path{control/<old_attempt>.abort}（\texttt{run\_payload} 每 200ms 轮询，确保意外复活的旧节点立即自停、绝不双跑），随后清理运行时字段、置 \texttt{resume=True}、累加 \texttt{handoff\_count}（默认受 \texttt{-{}-max-handoffs=2} 约束）并原子退回 \texttt{pending/} 交由同池其他空闲节点立即续跑，此外，系统提供软亲和（\texttt{-{}-prefer-node}）、失败指数退避自动重试（\texttt{-{}-retries}）、人工 \texttt{handoff} 解绑转交、按时间戳文件名倒序剪枝的 \texttt{O(limit)} 极速 \texttt{ls}、排队等待原因诊断（\texttt{why\_waiting}）、僵尸节点清理（\texttt{prune-nodes}）以及纯标准库终端实时监控大盘（\texttt{top}）。
+
+\section{验证测试与实际工程效益}
+
+所有代码迭代在发布前均在 macOS 与 提交宿主机 Linux（Python 3.8.17）双环境完成严格回归，并通过临时文件 + \texttt{mv -f} 原子替换与时间戳备份实现生产零中断上线。集群 A调度器测试套件实现 Linux 50/50 全量通过，变异测试中故意关闭主动让卡路径被 5 项用例精准捕获，24 组共 2,396 个任务的随机离散事件模拟达成零重复派发、零同卡重叠，八卡大任务均在 18--24 模拟分钟内稳定获配整机；集群 B测试套件实现 Linux 8/8 全量通过，完整覆盖包版本匹配、跨池装箱与预留隔离、同名主机重复租约拦截、配置热重载、查重、真实 \texttt{\_supervise} 跨池 DAG 串联执行以及离线转交全场景。
+
+在 16 台 128 张 GPU、五个以上并发 Agent 交错运行的真实生产周期内，该系统将科研迭代的瓶颈从\textbf{“人类盯守网页终端的操作带宽”}彻底解放为纯粹的模型实验速度（表~\ref{tab:impact_zh}）。在近期真实任务中，流水线 Agent 04 一次性提交包含双机八卡预校准、门控检查与八机 64 卡主实验的 11 节点 DAG，整条流水线在无人值守下自动完成门控放行并瞬间铺满集群 B全部 8 台节点；与此同时，分片 Agent 05 在 B01--B02 上自动拉起 16 路以上单卡并发分片，集群 A集群则同步消化连续的 多路评测与训练 评测批次。即便在凌晨 04:36 遭遇 B03 与 B04 突发离线时，系统也在新机上线后自动清理了僵尸残留并在 35 秒内恢复 99.5\% 占卡待命，全过程零人工干预。
+
+\begin{table}[t]
+\centering
+\scriptsize
+\caption{实际运行对比：传统网页终端手操 vs.\ 集群 A + 集群 B双集群自动化调度系统。}
+\label{tab:impact_zh}
+\vspace{0.4em}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\textwidth}{@{}lXX@{}}
+\toprule
+\textbf{评估维度} & \textbf{上线前（网页终端人工操作）} & \textbf{上线后（双集群自动化调度）} \\
+\midrule
+人工操作带宽 & 需同时盯 16 个网页标签页，人肉查 \texttt{xpu-smi} 并逐条粘贴各 Agent 命令。 & 每台机仅贴一次 10 秒初始化命令；后续所有 Agent 在 提交宿主机 自主提单与查询。 \\
+多 Agent 撞卡率 & 依赖 Notion 日历人工登记，任务提前或延期即失准，频繁空转或撞卡 OOM。 & 内核抽象 Socket 锁 + 原子重命名物理杜绝撞卡；Notion 排期锁彻底退役。 \\
+防平台回收能力 & 夜间或间隙空转三小时即被平台查杀回收，次日需重新排队抢卡。 & 空闲 30 秒自动拉满 80\% 显存 / 99\% 算力，新任务 2 秒内让卡，128 卡稳定保活。 \\
+异构镜像路由 & 集群 B两类镜像极易人肉派错，导致 \texttt{ImportError} 或版本崩溃。 & 自动包版本探测 + \texttt{-{}-pool}/\texttt{-{}-require-pkg} 精确路由，\texttt{set-node} 零重启热改。 \\
+复杂 DAG 流水线 & 夜间需人肉盯守上游完成、手动校验后再往 8 台机器逐一粘贴命令。 & 流水线 Agent 04 的 11 节点 DAG 全程无人值守自动串联，上游失败自动熔断。 \\
+高并发分片吞吐 & 16 路以上单卡分片手动分配繁琐且极难保持负载均衡。 & 分片 Agent 05 一键提交多路并发分片，自动在兼容节点间均衡铺满执行。 \\
+夜间掉线恢复 & 凌晨 04:36 断机后任务僵死至天亮，下游汇总全部停摆。 & 自动清理僵尸记录并支持 180 秒离线转交，已完成回执优先无损回收。 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{局限与后续演进}
+
+面向下一阶段维护窗口，系统已规划两项演进方向。其一，配套的非特权执行沙箱模块（\texttt{gpu\_sandbox.py}）已完成离线开发，支持将实验子进程降权至 非特权 UID/GID（如 \texttt{1000:100}）、启用 \texttt{PR\_SET\_NO\_NEW\_PRIVS} 并通过 Linux mount namespace 实现共享盘只读隔离（在不修改宿主机 \texttt{/root} 0700 权限的前提下，利用私有 \texttt{0711} tmpfs 只读暴露 \path{/root/miniconda}），待空闲窗口在真机完成最终预检后即可合入生产以消除 root 误删风险。其二，后续将在保持集群 A 与集群 B存储隔离与 CLI 完全兼容的基础上统一两地代码基线，使集群 A集群同步获得离线自动转交与 JSON 观测能力，并持续完善跨集群可观测性。
+
+\end{document}

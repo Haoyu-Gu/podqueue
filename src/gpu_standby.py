@@ -34,6 +34,16 @@ DEFAULT_MEM_RATIO = 0.80
 DEFAULT_MATMUL_SIZE = 4096
 DEFAULT_QUIET = 30
 DEFAULT_STANDBY_MODE = "steady"
+DEFAULT_UTIL_FLOOR = 50
+DEFAULT_BOOST_QUIET = 120
+DEFAULT_BOOST_DUTY = 0.65
+DEFAULT_BOOST_MATMUL_SIZE = 2048
+BOOST_START_MEM_RATIO = 0.85
+BOOST_STOP_MEM_RATIO = 0.88
+BOOST_START_FREE_MIB = 12288
+BOOST_STOP_FREE_MIB = 8192
+BOOST_HIGH_UTIL = 92
+BOOST_HIGH_HOLD = 15
 HEALTHY_SECONDS = 60
 MAX_ALLOCATIONS = 256
 MAX_BACKOFF = 300
@@ -305,6 +315,10 @@ def active_workers(gpus=None):
     return [i for i in (gpus if gpus is not None else GPUS) if active(f"worker.{i}")]
 
 
+def active_boosters(gpus=None):
+    return [i for i in (gpus if gpus is not None else GPUS) if active(f"boost.{i}")]
+
+
 def cards(spec, max_gpu=15):
     group = set()
     for block in spec.split(","):
@@ -328,7 +342,9 @@ def reserve(ids):
 
 def released(devices, ids):
     return (
-        devices is not None and free(devices, ids) and not any(active(f"worker.{i}") for i in ids)
+        devices is not None
+        and free(devices, ids)
+        and not any(active(f"worker.{i}") or active(f"boost.{i}") for i in ids)
     )
 
 
@@ -415,6 +431,10 @@ def _stdin_closed():
 
 def yielding(gpu_id):
     return _stdin_closed() or active(gpu_id) or active("stop")
+
+
+def boost_yielding(gpu_id):
+    return _stdin_closed() or active("stop") or (not active(gpu_id))
 
 
 def _sleep_interruptible(gpu_id, seconds):
@@ -528,6 +548,74 @@ def worker_loop(gpu_id, mem_ratio, matmul_size, mode=DEFAULT_STANDBY_MODE):
             del hold, a, b, out
 
 
+def boost_worker_loop(gpu_id, matmul_size, duty):
+    """Low-VRAM duty-cycled compute filler co-located with a low-util managed job."""
+    with claim(f"boost.{gpu_id}"):
+        if boost_yielding(gpu_id):
+            return
+        import torch
+
+        if boost_yielding(gpu_id):
+            return
+        if not torch.cuda.is_available():
+            raise RuntimeError(f"CUDA/XPU unavailable in boost worker for GPU {gpu_id}")
+        device = torch.device("cuda:0")
+        duty = max(0.10, min(0.90, float(duty)))
+        cycle = 0.20
+        busy_target = cycle * duty
+        with torch.inference_mode():
+            if boost_yielding(gpu_id):
+                return
+            n = matmul_size
+            try:
+                a = torch.randn((n, n), device=device, dtype=torch.bfloat16)
+                if boost_yielding(gpu_id):
+                    return
+                b = torch.randn((n, n), device=device, dtype=torch.bfloat16)
+                if boost_yielding(gpu_id):
+                    return
+                out = torch.empty((n, n), device=device, dtype=torch.bfloat16)
+                torch.matmul(a, b, out=out)
+                torch.cuda.synchronize(device)
+            except RuntimeError as exc:
+                if "out of memory" in str(exc).lower():
+                    log(f"GPU {gpu_id} util-boost OOM on init, yielding safely")
+                    return
+                raise
+
+            log(f"GPU {gpu_id} util-boost active: matmul={n} bf16 duty={duty:.2f} (no extra VRAM hold)")
+            next_lock_check = time.monotonic() + 0.5
+            while True:
+                if _stdin_closed():
+                    break
+                now = time.monotonic()
+                if now >= next_lock_check:
+                    if active("stop") or not active(gpu_id):
+                        break
+                    next_lock_check = now + 0.5
+                t0 = time.monotonic()
+                try:
+                    while (time.monotonic() - t0) < busy_target:
+                        for _ in range(4):
+                            torch.matmul(a, b, out=out)
+                        torch.cuda.synchronize(device)
+                        if _stdin_closed():
+                            return
+                except RuntimeError as exc:
+                    if "out of memory" in str(exc).lower():
+                        log(f"GPU {gpu_id} util-boost OOM during loop, yielding safely")
+                        break
+                    raise
+                elapsed = max(0.001, time.monotonic() - t0)
+                rest = max(0.01, (elapsed / duty) - elapsed)
+                end_sleep = time.monotonic() + min(rest, 0.5)
+                while time.monotonic() < end_sleep:
+                    if _stdin_closed():
+                        return
+                    time.sleep(min(0.02, end_sleep - time.monotonic()))
+            del a, b, out
+
+
 def reap_many(children, fast=False):
     for proc in children:
         if proc.stdin and not proc.stdin.closed:
@@ -580,6 +668,28 @@ def spawn_worker(gpu_id, mem_ratio, matmul_size, mode=DEFAULT_STANDBY_MODE):
     )
 
 
+def spawn_boost_worker(gpu_id, matmul_size, duty):
+    env = os.environ.copy()
+    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+    return subprocess.Popen(
+        [
+            sys.executable,
+            "-Bu",
+            str(Path(__file__).resolve()),
+            "_boost_worker",
+            "--gpu",
+            str(gpu_id),
+            "--matmul-size",
+            str(matmul_size),
+            "--duty",
+            f"{duty:.3f}",
+        ],
+        stdin=subprocess.PIPE,
+        env=env,
+        start_new_session=True,
+    )
+
+
 class Sampler:
     """Only use completed, distinct snapshots. Never wait for SMI in a tick."""
 
@@ -621,17 +731,42 @@ def compute_cards(pid, gpus=None):
 
 
 class WorkerPool:
-    """Shared by watch and daemon. Supports dynamic GPU counts and steady/wave modes."""
+    """Shared by watch and daemon. Supports dynamic GPU counts, steady/wave standby, and low-util boost."""
 
-    def __init__(self, quiet, ratio, size, mode=DEFAULT_STANDBY_MODE, gpus=None):
+    def __init__(
+        self,
+        quiet,
+        ratio,
+        size,
+        mode=DEFAULT_STANDBY_MODE,
+        gpus=None,
+        util_boost=True,
+        util_floor=DEFAULT_UTIL_FLOOR,
+        boost_quiet=DEFAULT_BOOST_QUIET,
+        boost_duty=DEFAULT_BOOST_DUTY,
+        boost_size=DEFAULT_BOOST_MATMUL_SIZE,
+    ):
         self.quiet, self.ratio, self.size, self.mode = quiet, ratio, size, mode
         self.gpus = tuple(gpus) if gpus is not None else GPUS
+        self.util_boost = bool(util_boost)
+        self.util_floor = int(util_floor)
+        self.boost_quiet = int(boost_quiet)
+        self.boost_duty = float(boost_duty)
+        self.boost_size = int(boost_size)
         self.workers = {}
         self.retiring = {}
+        self.boosters = {}
+        self.retiring_boosters = {}
         self.idle = {}
         self.healthy = {}
+        self.low_util_since = {}
+        self.high_util_since = {}
+        self.boost_healthy = {}
         self.failures = dict.fromkeys(self.gpus, 0)
         self.retry = dict.fromkeys(self.gpus, 0)
+        self.boost_failures = dict.fromkeys(self.gpus, 0)
+        self.boost_retry = dict.fromkeys(self.gpus, 0)
+        self.boost_cooldown = dict.fromkeys(self.gpus, 0)
         self.hold_until = dict.fromkeys(self.gpus, 0)
         self.seen = scan_compute_procs({os.getpid()})
         self.external = set()
@@ -646,6 +781,9 @@ class WorkerPool:
             for i in cur:
                 self.failures.setdefault(i, 0)
                 self.retry.setdefault(i, 0)
+                self.boost_failures.setdefault(i, 0)
+                self.boost_retry.setdefault(i, 0)
+                self.boost_cooldown.setdefault(i, 0)
                 self.hold_until.setdefault(i, 0)
 
     def stop(self, ids, fast=True):
@@ -660,9 +798,23 @@ class WorkerPool:
         if children:
             reap_many(children, fast=fast)
 
+    def stop_boost(self, ids, fast=True):
+        children = []
+        for i in sorted(ids):
+            self.low_util_since.pop(i, None)
+            self.high_util_since.pop(i, None)
+            self.boost_healthy.pop(i, None)
+            if i in self.boosters:
+                proc = self.boosters.pop(i)
+                children.append(proc)
+                self.retiring_boosters[i] = proc
+        if children:
+            reap_many(children, fast=fast)
+
     def close(self):
         self.stop(list(self.workers), fast=False)
-        wait_batch(list(self.retiring.values()), 1.5)
+        self.stop_boost(list(self.boosters), fast=False)
+        wait_batch(list(self.retiring.values()) + list(self.retiring_boosters.values()), 1.5)
 
     def failed(self, i, now, reason):
         self.failures[i] = self.failures.get(i, 0) + 1
@@ -670,10 +822,19 @@ class WorkerPool:
         self.retry[i] = now + delay
         log(f"Worker {i} failed ({reason}), retry in {delay}s")
 
+    def boost_failed(self, i, now, reason):
+        self.boost_failures[i] = self.boost_failures.get(i, 0) + 1
+        delay = min(MAX_BACKOFF, 15 * 2 ** min(self.boost_failures[i] - 1, 5))
+        self.boost_retry[i] = now + delay
+        log(f"Util-boost {i} failed ({reason}), retry in {delay}s")
+
     def quick(self, now, reserved, managed):
         for i, proc in list(self.retiring.items()):
             if proc.poll() is not None:
                 del self.retiring[i]
+        for i, proc in list(self.retiring_boosters.items()):
+            if proc.poll() is not None:
+                del self.retiring_boosters[i]
         self.stop(reserved)
         for i, proc in list(self.workers.items()):
             rc = proc.poll()
@@ -682,10 +843,20 @@ class WorkerPool:
                 self.healthy.pop(i, None)
                 if rc:
                     self.failed(i, now, rc)
+        for i, proc in list(self.boosters.items()):
+            rc = proc.poll()
+            if rc is not None:
+                del self.boosters[i]
+                self.boost_healthy.pop(i, None)
+                self.high_util_since.pop(i, None)
+                if rc:
+                    self.boost_failed(i, now, rc)
         own_roots = (
             {os.getpid()}
             | {p.pid for p in self.workers.values()}
             | {p.pid for p in self.retiring.values()}
+            | {p.pid for p in self.boosters.values()}
+            | {p.pid for p in self.retiring_boosters.values()}
         )
         ignored = descendant_pids(own_roots)
         current = scan_compute_procs(ignored)
@@ -704,8 +875,11 @@ class WorkerPool:
             self.smi_errors += 1
             self.healthy.clear()
             self.idle.clear()
+            self.low_util_since.clear()
+            self.high_util_since.clear()
             if self.smi_errors >= SMI_YIELD_FAILS:
                 self.stop(self.gpus)
+                self.stop_boost(self.gpus)
             return set(self.gpus)
         self.sync_gpus(devices)
         self.smi_errors = 0
@@ -713,13 +887,85 @@ class WorkerPool:
         for i in self.gpus:
             used, _, util, pids = devices[i]
             worker = self.workers.get(i)
-            own = {worker.pid} if worker else set()
+            booster = self.boosters.get(i)
+            own = set()
+            if worker:
+                own.add(worker.pid)
+            if booster:
+                own.add(booster.pid)
             own.update(pid for pid in pids if i in managed.get(pid, ()))
             if pids - own or (not own and (used > MAX_IDLE_MIB or util)):
                 external.add(i)
         self.stop(self.gpus if external - reserved - self.external else external)
         self.external = external
         return external
+
+    def manage_boost(self, now, devices, boostable_gpus):
+        """Co-locate lightweight compute filler on managed GPUs stuck below util_floor."""
+        if not self.util_boost or devices is None:
+            self.stop_boost(self.gpus)
+            return
+        self.sync_gpus(devices)
+        eligible = set(boostable_gpus) & set(self.gpus)
+        self.stop_boost(set(self.gpus) - eligible)
+        for i in sorted(eligible):
+            used_mib, total_mib, util, pids = devices[i]
+            free_mib = max(0, total_mib - used_mib)
+            mem_ratio = used_mib / max(1, total_mib)
+            if i in self.boosters:
+                if mem_ratio >= BOOST_STOP_MEM_RATIO or free_mib < BOOST_STOP_FREE_MIB:
+                    log(
+                        f"GPU {i} util-boost yielding (VRAM {used_mib}/{total_mib} MiB, "
+                        f"{mem_ratio * 100:.1f}%, free={free_mib} MiB)"
+                    )
+                    self.stop_boost([i], fast=True)
+                    self.boost_cooldown[i] = now + 60
+                    continue
+                if util >= BOOST_HIGH_UTIL:
+                    if now - self.high_util_since.setdefault(i, now) >= BOOST_HIGH_HOLD:
+                        log(
+                            f"GPU {i} util-boost yielding (util={util}% >= {BOOST_HIGH_UTIL}% "
+                            f"for {BOOST_HIGH_HOLD}s)"
+                        )
+                        self.stop_boost([i], fast=True)
+                        self.boost_cooldown[i] = now + 30
+                    continue
+                self.high_util_since.pop(i, None)
+                if self.boosters[i].pid not in pids:
+                    self.boost_healthy.pop(i, None)
+                elif now - self.boost_healthy.setdefault(i, now) >= HEALTHY_SECONDS:
+                    self.boost_failures[i] = 0
+                continue
+
+            self.high_util_since.pop(i, None)
+            if (
+                i in self.retiring_boosters
+                or now < self.boost_retry.get(i, 0)
+                or now < self.boost_cooldown.get(i, 0)
+            ):
+                self.low_util_since.pop(i, None)
+                continue
+            vram_ok = (mem_ratio <= BOOST_START_MEM_RATIO) and (free_mib >= BOOST_START_FREE_MIB)
+            if util < self.util_floor and vram_ok:
+                if now - self.low_util_since.setdefault(i, now) >= self.boost_quiet:
+                    self.low_util_since.pop(i, None)
+                    if (
+                        not active(i)
+                        or active("stop")
+                        or active(f"boost.{i}")
+                        or active(f"worker.{i}")
+                    ):
+                        continue
+                    try:
+                        log(
+                            f"GPU {i} low util ({util}% < {self.util_floor}% for {self.boost_quiet}s, "
+                            f"free={free_mib} MiB); starting util-boost"
+                        )
+                        self.boosters[i] = spawn_boost_worker(i, self.boost_size, self.boost_duty)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        self.boost_failed(i, now, exc)
+            else:
+                self.low_util_since.pop(i, None)
 
     def fill(self, now, devices, busy):
         self.sync_gpus(devices)
@@ -741,6 +987,18 @@ class WorkerPool:
                     self.workers[i] = spawn_worker(i, self.ratio, self.size, self.mode)
                 except (OSError, subprocess.SubprocessError) as exc:
                     self.failed(i, now, exc)
+
+
+def check_boost_config(util_floor, boost_quiet, boost_duty, boost_size):
+    if not (
+        1 <= util_floor <= 95
+        and 10 <= boost_quiet <= 3600
+        and 0.10 <= boost_duty <= 0.90
+        and 256 <= boost_size <= 8192
+    ):
+        raise ValueError(
+            "Expected util-floor=1..95, boost-quiet=10..3600, boost-duty=0.10..0.90, boost-matmul-size=256..8192"
+        )
 
 
 def check_config(quiet, mem_ratio, matmul_size, mode=DEFAULT_STANDBY_MODE):
@@ -803,6 +1061,11 @@ def main(argv=None):
     wk.add_argument("--matmul-size", type=int, default=DEFAULT_MATMUL_SIZE)
     wk.add_argument("--mode", choices=("steady", "wave"), default=DEFAULT_STANDBY_MODE)
 
+    bw = subs.add_parser("_boost_worker")
+    bw.add_argument("--gpu", type=int, required=True)
+    bw.add_argument("--matmul-size", type=int, default=DEFAULT_BOOST_MATMUL_SIZE)
+    bw.add_argument("--duty", type=float, default=DEFAULT_BOOST_DUTY)
+
     for name in ("status", "stop"):
         subs.add_parser(name)
 
@@ -815,10 +1078,12 @@ def main(argv=None):
         return run(cards(args.devices), args.command, backend=args.backend)
     elif args.cmd == "_worker":
         worker_loop(args.gpu, args.mem_ratio, args.matmul_size, args.mode)
+    elif args.cmd == "_boost_worker":
+        boost_worker_loop(args.gpu, args.matmul_size, args.duty)
     elif args.cmd == "stop":
         with claim("stop"):
             for _ in range(100):
-                if not active("watch") and not active_workers():
+                if not active("watch") and not active_workers() and not active_boosters():
                     log("Standby off. Foreground processes unchanged.")
                     return 0
                 time.sleep(0.25)
@@ -833,6 +1098,8 @@ def main(argv=None):
             active("watch"),
             "standby_gpus:",
             active_workers(gpus),
+            "boost_gpus:",
+            active_boosters(gpus),
             "reserved:",
             requested(gpus),
         )

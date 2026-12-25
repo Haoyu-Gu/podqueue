@@ -13,11 +13,11 @@ A pure Python 3.8+ standard-library distributed GPU scheduler built for constrai
 - **POSIX Atomic Queue (Maildir Pattern)**: Atomic `os.rename()` ticket claiming, exclusive `os.link()` submission, private `control/` staging for failure/failover transitions, and per-file `EIO` fault isolation.
 - **Kernel-Scoped Locking & Detached Supervision**: Linux abstract UNIX domain socket locks (zero stale lock files on `SIGKILL`), ascending-order deadlock-free reservation, `pass_fds` lock inheritance to detached `_supervise` processes (surviving daemon restarts), and `PR_SET_CHILD_SUBREAPER` process-group draining.
 - **Triple-Factor Identity Verification**: Combines `/proc/sys/kernel/random/boot_id`, `/proc/<pid>/stat` start ticks, and primary IPv4 to handle containerized Pods sharing identical hostnames.
-- **Cooperative Standby (`steady | wave`)**: Prevents platform idle-reclamation with configurable VRAM/compute load (constant or breathing wave profile) and `<2s` teardown on incoming jobs, plus `/proc` PPID descendant-tree filtering to avoid false yields on framework helper subprocesses.
+- **Cooperative Standby (`steady | wave`) & Low-Util Auto-Boost**: Prevents platform idle-reclamation with configurable VRAM/compute load (`<2s` teardown on incoming jobs) and `/proc` PPID descendant-tree filtering. For inefficient jobs whose GPU utilization stays below `--util-floor` (default `50%`) for `--boost-quiet` (`120s`), automatically co-locates a zero-extra-VRAM duty-cycled BF16 compute filler (`65%` duty cycle) with instant OOM-guard yield (`>=88%` VRAM or `<8 GiB` free), automatic high-util yield (`>=92%` for `15s`), and per-job `--no-util-boost` opt-out.
 - **Heterogeneous Pool & Package-Version Routing**: Startup read-only `importlib.metadata` probing, `--pool`, `--image-group`, `--require-tag`, versioned `--require-pkg` (e.g., `diffusers>=0.27`, `!diffusers`, `transformers<5.0`), and zero-restart `cluster_config.json` hot-reload via `set-node`.
-- **Scheduling, Soft Affinity, DAGs, Deduplication & Retries**: Priority + resume + SJF aging, 1–4 GPU packing deferral, full-node anti-starvation reservation, `--prefer-node` soft affinity, `--after-ok / --after-any / --after-fail` DAGs with iterative 3-color DFS cycle detection, `--dedup-key`, and optional `--retries N` exponential backoff.
+- **Scheduling, Soft Affinity, In-Place Reprioritization, DAGs, Deduplication & Retries**: Priority + resume + SJF aging, race-free in-place `set-priority` (`reprioritize`) for single jobs or entire `--workflow-id` batches, 1–4 GPU packing deferral, full-node anti-starvation reservation, `--prefer-node` soft affinity, `--after-ok / --after-any / --after-fail` DAGs with iterative 3-color DFS cycle detection, `--dedup-key`, and optional `--retries N` exponential backoff.
 - **Split-Brain-Safe Offline Handoff**: Automatic 180s offline failover with receipt-first recovery (never re-runs jobs that completed right before node death) and attempt-scoped `.abort` files to stop reviving zombie supervisors.
-- **Fast Observability & TUI Dashboard**: `O(limit)` fast `ls` (reverse timestamp filename scan), `why_waiting` diagnostics, `ls --json`, `show <job_id> --json`, `prune-nodes`, and a pure-stdlib `top` live terminal dashboard.
+- **Fast Observability & TUI Dashboard**: `O(limit)` fast `ls` (reverse timestamp filename scan), `why_waiting` diagnostics, `ls --json`, `show <job_id> --json`, `prune-nodes`, and a pure-stdlib `top` live terminal dashboard with estimated-time progress bars (including overtime `>100%` alerts) and `+B` boost indicators.
 - **Optional Privilege-Drop Sandbox**: `src/gpu_sandbox.py` provides optional UID/GID drop, `PR_SET_NO_NEW_PRIVS`, and Linux mount-namespace read-only shared-filesystem isolation.
 
 ## Repository Layout
@@ -89,6 +89,10 @@ python3 -B "$S" submit \
 
 # Hot-update node pool without restarting daemons
 python3 -B "$S" set-node N01 --pool pool_b --image-group tf457_nodiff --tags pool_b,transformers4
+
+# Reprioritize pending jobs in place (single job, batch, or entire workflow)
+python3 -B "$S" set-priority <JOB_ID> 80
+python3 -B "$S" reprioritize --workflow-id wf_eval_01 -p 80 --json
 
 # Inspect, view logs, cancel, manually hand off, or prune stale nodes
 python3 -B "$S" show <JOB_ID> --json

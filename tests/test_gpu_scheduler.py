@@ -532,6 +532,95 @@ class TestSchedulerLinuxIntegration(unittest.TestCase):
             lines = marker.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(lines, ["N01:dit:default", "N03:ar"])
 
+    def test_set_priority_in_place_and_top_overtime_progress(self):
+        with tempfile.TemporaryDirectory() as td:
+            qdir = Path(td) / "queue"
+            dirs = sched.ensure_queue_dirs(qdir)
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                sched.main(["--queue-dir", str(qdir), "submit", "--name", "j_low", "--priority", "30", "--workflow-id", "wf_p", "--cmd", "echo 1"])
+                sched.main(["--queue-dir", str(qdir), "submit", "--name", "j_mid", "--priority", "50", "--workflow-id", "wf_p", "--cmd", "echo 2"])
+                sched.main(["--queue-dir", str(qdir), "submit", "--name", "j_other", "--priority", "40", "--no-util-boost", "--cmd", "echo 3"])
+            jids = [l.split("job_id=", 1)[1].split()[0] for l in buf.getvalue().splitlines() if "job_id=" in l]
+            j_low, j_mid, j_other = jids
+            self.assertTrue(sched.read_json(dirs["pending"] / f"{j_other}.json")["no_util_boost"])
+
+            # Single positional reprioritize
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = sched.main(["--queue-dir", str(qdir), "set-priority", j_low, "90", "--json"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out.getvalue())["updated"][0]["priority"], 90)
+            self.assertEqual([j["job_id"] for _, j in sched.list_pending_jobs(dirs["pending"], readonly=True)][0], j_low)
+
+            # Workflow batch reprioritize via alias
+            out2 = io.StringIO()
+            with contextlib.redirect_stdout(out2):
+                rc2 = sched.main(["--queue-dir", str(qdir), "reprioritize", "--workflow-id", "wf_p", "-p", "75", "--json"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(sorted(x["job_id"] for x in json.loads(out2.getvalue())["updated"]), sorted([j_low, j_mid]))
+
+            # Running job rejection & no resurrection
+            os.rename(dirs["pending"] / f"{j_other}.json", dirs["running"] / f"N01.{j_other}.json")
+            out3 = io.StringIO()
+            with contextlib.redirect_stdout(out3):
+                rc3 = sched.main(["--queue-dir", str(qdir), "set-priority", j_other, "99", "--json"])
+            self.assertEqual(rc3, 1)
+            self.assertFalse((dirs["pending"] / f"{j_other}.json").exists())
+
+            # Verify progress bar overtime (>100%) rendering
+            self.assertIn("135%", sched._progress_bar(810, 10))
+            self.assertIn("!!!!!!!!!!", sched._progress_bar(810, 10))
+            self.assertIn("50%", sched._progress_bar(300, 10))
+
+    def test_util_boost_low_util_vram_guard_and_high_util_yield(self):
+        pool = sb.WorkerPool(
+            quiet=30,
+            ratio=0.80,
+            size=4096,
+            gpus=tuple(range(8)),
+            util_boost=True,
+            util_floor=50,
+            boost_quiet=10,
+            boost_duty=0.65,
+            boost_size=2048,
+        )
+
+        def fake_spawn(gpu_id, matmul_size, duty):
+            p = mock.MagicMock()
+            p.pid = 9000 + gpu_id
+            p.poll.return_value = None
+            p.stdin = mock.MagicMock()
+            p.stdin.closed = False
+            return p
+
+        def make_devs(gpu0_used, gpu0_util, gpu0_pids):
+            devs = {i: (0, 98304, 0, set()) for i in range(8)}
+            devs[0] = (gpu0_used, 98304, gpu0_util, set(gpu0_pids))
+            return devs
+
+        with mock.patch.object(sb, "spawn_boost_worker", side_effect=fake_spawn), \
+             mock.patch.object(sb, "active", side_effect=lambda k: k == 0), \
+             mock.patch.object(sb, "reap_many"):
+            pool.manage_boost(100.0, make_devs(20480, 20, {500}), {0})
+            self.assertNotIn(0, pool.boosters)
+            pool.manage_boost(110.0, make_devs(20480, 20, {500}), {0})
+            self.assertIn(0, pool.boosters)
+            # Booster PID must not be flagged as external
+            self.assertEqual(pool.observe(make_devs(22000, 72, {500, 9000}), {0}, {500: {0}}), set())
+            # VRAM spike -> immediate OOM guard yield
+            pool.manage_boost(112.0, make_devs(88500, 70, {500, 9000}), {0})
+            self.assertNotIn(0, pool.boosters)
+            pool.retiring_boosters.clear()
+            # After 60s cooldown, respawn then yield on sustained high util >= 92%
+            pool.manage_boost(175.0, make_devs(20480, 15, {500}), {0})
+            pool.manage_boost(185.0, make_devs(20480, 15, {500}), {0})
+            self.assertIn(0, pool.boosters)
+            pool.manage_boost(190.0, make_devs(30000, 95, {500, 9000}), {0})
+            pool.manage_boost(205.0, make_devs(30000, 96, {500, 9000}), {0})
+            self.assertNotIn(0, pool.boosters)
+
 
 if __name__ == "__main__":
     unittest.main()

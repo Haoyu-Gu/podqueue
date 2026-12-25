@@ -1590,6 +1590,15 @@ class Scheduler:
     def occupied(self):
         return self.blocked | {i for r in self.jobs.values() for i in r.gpus}
 
+    def boostable_gpus(self):
+        if self.no_standby:
+            return set()
+        out = set()
+        for r in self.jobs.values():
+            if r.phase == "running" and not r.job.get("no_util_boost", False):
+                out.update(r.gpus)
+        return out - self.external
+
     def heartbeat(self, now, busy, online=True):
         self.refresh_profile()
         fresh = self.devices and now - self.last_sample < 5 and self.recovered
@@ -1613,6 +1622,7 @@ class Scheduler:
             "available_gpus": avail,
             "busy_gpu_count": len(all_gpus) - len(avail),
             "standby_gpus": sorted(self.pool.workers),
+            "boost_gpus": sorted(getattr(self.pool, "boosters", ())),
             "external_gpus": sorted(self.external),
             "reserved_for": self.reserved_for,
             "active_jobs": [
@@ -1620,7 +1630,7 @@ class Scheduler:
                     job_id=r.jid,
                     phase=r.phase,
                     gpus=r.gpus,
-                    **{k: r.job.get(k) for k in ("agent", "name", "pid", "started_at", "log_path")},
+                    **{k: r.job.get(k) for k in ("agent", "name", "pid", "started_at", "started_ts", "estimated_minutes", "log_path")},
                 )
                 for r in self.jobs.values()
             ],
@@ -1654,6 +1664,8 @@ class Scheduler:
         reserved = set(sb.requested(self.pool.gpus))
         masks = managed_masks(self.jobs)
         held = self.pool.quick(now, reserved | self.occupied(), masks)
+        if hasattr(self.pool, "stop_boost"):
+            self.pool.stop_boost(set(self.pool.gpus) - self.boostable_gpus())
         if not self.recovered:
             self.recover()
         if sample is not None:
@@ -1678,6 +1690,10 @@ class Scheduler:
             busy |= self.occupied()
             if not self.no_standby:
                 self.pool.fill(now, self.devices, busy)
+                if hasattr(self.pool, "manage_boost"):
+                    self.pool.manage_boost(now, self.devices, self.boostable_gpus())
+        elif sample is not None and hasattr(self.pool, "stop_boost"):
+            self.pool.stop_boost(self.pool.gpus)
         if now >= self.next_hb:
             self.heartbeat(now, busy)
 
@@ -1740,8 +1756,14 @@ def run_daemon(
     handoff_timeout=OFFLINE_HANDOFF_SECONDS,
     standby_mode=sb.DEFAULT_STANDBY_MODE,
     backend=None,
+    util_boost=True,
+    util_floor=sb.DEFAULT_UTIL_FLOOR,
+    boost_quiet=sb.DEFAULT_BOOST_QUIET,
+    boost_duty=sb.DEFAULT_BOOST_DUTY,
+    boost_size=sb.DEFAULT_BOOST_MATMUL_SIZE,
 ):
     sb.check_config(quiet, mem_ratio, matmul_size, standby_mode)
+    sb.check_boost_config(util_floor, boost_quiet, boost_duty, boost_size)
     valid_node(node_id)
     if handoff_timeout < 0:
         raise ValueError("handoff-timeout must be >= 0")
@@ -1764,7 +1786,17 @@ def run_daemon(
                     return
                 time.sleep(1)
         check_duplicate_node_lease(dirs, node_id, primary_ip=primary_ip)
-        pool = sb.WorkerPool(quiet, mem_ratio, matmul_size, mode=standby_mode)
+        pool = sb.WorkerPool(
+            quiet,
+            mem_ratio,
+            matmul_size,
+            mode=standby_mode,
+            util_boost=(util_boost and not no_standby),
+            util_floor=util_floor,
+            boost_quiet=boost_quiet,
+            boost_duty=boost_duty,
+            boost_size=boost_size,
+        )
         sampler = sb.Sampler(backend=backend)
         cfg_file = Path(config_path) if config_path else (dirs["root"] / "cluster_config.json")
         daemon = Scheduler(
@@ -1940,6 +1972,7 @@ def cmd_submit(args):
         "cwd": args.cwd or os.getcwd(),
         "preempt": args.preempt,
         "preemptible": args.preemptible,
+        "no_util_boost": bool(getattr(args, "no_util_boost", False)),
         "after_ok": after_ok,
         "after_any": after_any,
         "after_fail": after_fail,
@@ -2234,14 +2267,48 @@ def _bar(pct, width=10):
     return "[" + "#" * filled + "-" * (width - filled) + "]"
 
 
+def _progress_bar(elapsed_sec, est_min, width=10):
+    if elapsed_sec is None or not isinstance(est_min, (int, float)) or est_min <= 0:
+        return "[" + "-" * width + "]  --%"
+    pct = (elapsed_sec / (est_min * 60.0)) * 100.0
+    if pct > 100.0:
+        return "[" + "!" * width + f"] {min(pct, 9999):4.0f}%"
+    return f"{_bar(pct, width)} {pct:4.0f}%"
+
+
+def _load_running_meta(dirs, online):
+    meta = {}
+    rdir = dirs["running"]
+    if not rdir.is_dir():
+        return meta
+    for n in online:
+        node = str(n.get("node") or "")
+        for entry in n.get("active_jobs") or ():
+            jid = str(entry.get("job_id") or "")
+            if not jid:
+                continue
+            for p in ([rdir / f"{node}.{jid}.json"] if node else []) + [rdir / f"{jid}.json"]:
+                try:
+                    t = read_json(p)
+                except (OSError, ValueError):
+                    continue
+                meta[jid] = {
+                    "estimated_minutes": t.get("estimated_minutes"),
+                    "started_ts": t.get("started_ts"),
+                }
+                break
+    return meta
+
+
 def render_top(dirs, pool_filter=None):
     now_ts = time.time()
     online = load_peer_statuses(dirs["status"], None, now_ts)
     if pool_filter:
         online = [n for n in online if n.get("pool") == pool_filter]
     pending = list_pending_jobs(dirs["pending"], now_ts, readonly=True)
+    run_meta = _load_running_meta(dirs, online)
     lines = [
-        f"=== FS-GPU-Scheduler Top ({CLUSTER_NAME}) | {now_bj()} | "
+        f"=== PodQueue Top ({CLUSTER_NAME}) | {now_bj()} | "
         f"Online Nodes: {len(online)} | Pending: {len(pending)} ==="
     ]
     if not online:
@@ -2251,21 +2318,48 @@ def render_top(dirs, pool_filter=None):
         gpu_cnt = n.get("gpu_count") or len(gmap) or 8
         avail = len(n.get("available_gpus") or ())
         stby = len(n.get("standby_gpus") or ())
+        boost = n.get("boost_gpus") or []
         running_jobs = n.get("active_jobs") or []
         summary = n.get("gpu_summary") or {}
         avg_u = summary.get("avg_util", 0.0)
         tot_u = summary.get("total_used_mib", 0)
         tot_m = summary.get("total_mib", 1)
         mem_pct = 100.0 * tot_u / max(1, tot_m)
+        boost_str = f" boost={boost}" if boost else ""
         lines.append(
             f"Node {n['node']:<6} pool={str(n.get('pool', '-')):<8} "
-            f"avail={avail}/{gpu_cnt} stby={stby} jobs={len(running_jobs)} "
+            f"avail={avail}/{gpu_cnt} stby={stby}{boost_str} jobs={len(running_jobs)} "
             f"util={_bar(avg_u)} {avg_u:5.1f}% mem={_bar(mem_pct)} {mem_pct:5.1f}%"
         )
         for entry in running_jobs[:4]:
+            jid = str(entry.get("job_id") or "")
+            rm = run_meta.get(jid, {})
+            est = entry.get("estimated_minutes")
+            if est is None:
+                est = rm.get("estimated_minutes")
+            st_ts = entry.get("started_ts")
+            if st_ts is None:
+                st_ts = rm.get("started_ts")
+            elapsed = max(0, int(now_ts - st_ts)) if isinstance(st_ts, (int, float)) else None
+            if elapsed is None and entry.get("started_at"):
+                try:
+                    elapsed = max(
+                        0,
+                        int(now_ts - datetime.datetime.fromisoformat(entry["started_at"]).timestamp()),
+                    )
+                except (ValueError, TypeError):
+                    elapsed = None
+            age = (
+                f"{elapsed // 3600:02}:{elapsed // 60 % 60:02}:{elapsed % 60:02}"
+                if elapsed is not None
+                else "--:--:--"
+            )
+            est_lbl = f"{int(round(est))}m" if isinstance(est, (int, float)) and est > 0 else "?m"
+            prog = _progress_bar(elapsed, est)
+            btag = " +B" if set(entry.get("gpus") or ()).intersection(boost) else ""
             lines.append(
-                f"    -> [{entry.get('phase')}] {entry.get('job_id')} "
-                f"agent={entry.get('agent')} gpus={entry.get('gpus')}"
+                f"    -> [{entry.get('phase')}] {age}/{est_lbl} {prog} "
+                f"{entry.get('job_id')} agent={entry.get('agent')} gpus={entry.get('gpus')}{btag}"
             )
     if pending:
         lines.append(f"Pending Queue ({len(pending)}):")
@@ -2395,10 +2489,12 @@ def cmd_ls(args):
             if summary
             else ""
         )
+        boost_gpus = peer.get("boost_gpus") or []
+        boost_str = f" boost={boost_gpus}" if boost_gpus else ""
         print(
             f"Node {node} [pool={peer.get('pool', '?')} group={peer.get('image_group', '?')} "
             f"ip={peer.get('primary_ip') or '?'}]: available={peer['available_gpus']} "
-            f"standby={peer.get('standby_gpus')} reserved_for={peer.get('reserved_for')}{util_str}"
+            f"standby={peer.get('standby_gpus')}{boost_str} reserved_for={peer.get('reserved_for')}{util_str}"
         )
         for entry in peer.get("active_jobs", []):
             print(
@@ -2539,6 +2635,139 @@ def cmd_handoff(args):
     return 0
 
 
+def _find_non_pending_state(dirs, jid):
+    for p in sorted(dirs["running"].glob(f"*.{jid}.json")):
+        if p.name.startswith("."):
+            continue
+        try:
+            job = read_json(p)
+            node = job.get("assigned_node") or p.stem.partition(".")[0]
+            prio = job.get("priority")
+            return f"already running on {node} (priority={prio}); only pending jobs can be reprioritized in place"
+        except (OSError, ValueError):
+            return f"already running ({p.name}); only pending jobs can be reprioritized in place"
+    if exists(dirs["running"] / f"{jid}.json"):
+        return "already running; only pending jobs can be reprioritized in place"
+    if exists(dirs["done"] / f"{jid}.json"):
+        return "already done"
+    if exists(dirs["failed"] / f"{jid}.json"):
+        return "already failed"
+    return "job not found"
+
+
+def reprioritize_pending_job(dirs, job_id, new_priority):
+    """Atomically update a pending job's priority without risking resurrection of claimed jobs."""
+    jid = valid_id(job_id)
+    if type(new_priority) is not int:
+        raise ValueError("Priority must be an integer")
+    src = dirs["pending"] / f"{jid}.json"
+    staged = dirs["pending"] / f".repri.{jid}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    try:
+        os.rename(src, staged)
+    except FileNotFoundError:
+        return {
+            "job_id": jid,
+            "ok": False,
+            "reason": _find_non_pending_state(dirs, jid),
+        }
+    try:
+        job = read_json(staged)
+        if job.get("status") != "pending":
+            raise ValueError(f"Job {jid} status is {job.get('status')!r}, expected 'pending'")
+        old_priority = job.get("priority")
+        job["priority"] = new_priority
+        job["priority_updated_at"] = now_bj()
+        atomic_write_json(src, job, exclusive=True)
+    except BaseException:
+        if not exists(src) and exists(staged):
+            try:
+                os.rename(staged, src)
+            except OSError:
+                pass
+        raise
+    else:
+        staged.unlink(missing_ok=True)
+    return {
+        "job_id": jid,
+        "ok": True,
+        "name": job.get("name"),
+        "agent": job.get("agent"),
+        "old_priority": old_priority,
+        "priority": new_priority,
+        "updated_at": job["priority_updated_at"],
+    }
+
+
+def _parse_set_priority_args(args):
+    targets = list(args.targets or [])
+    new_priority = args.priority
+    if new_priority is None:
+        if args.workflow_id:
+            if len(targets) == 1:
+                raw_prio = targets.pop()
+                try:
+                    new_priority = int(raw_prio)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid priority {raw_prio!r}; pass --priority <INT>") from exc
+            else:
+                raise ValueError("Pass --priority <INT> (or -p <INT>) when using --workflow-id")
+        else:
+            if len(targets) < 2:
+                raise ValueError("Usage: set-priority <job_id> <priority> or set-priority <job_id...> -p <priority>")
+            raw_prio = targets.pop()
+            try:
+                new_priority = int(raw_prio)
+            except ValueError as exc:
+                raise ValueError(f"Invalid priority {raw_prio!r}; must be an integer") from exc
+    return targets, new_priority
+
+
+def cmd_set_priority(args):
+    dirs = ensure_queue_dirs(Path(args.queue_dir))
+    explicit_ids, new_priority = _parse_set_priority_args(args)
+    job_ids = []
+    seen = set()
+    for raw_id in explicit_ids:
+        jid = valid_id(raw_id)
+        if jid not in seen:
+            seen.add(jid)
+            job_ids.append(jid)
+    if args.workflow_id:
+        for _, job in list_pending_jobs(dirs["pending"], readonly=True):
+            if job.get("workflow_id") == args.workflow_id:
+                jid = job["job_id"]
+                if jid not in seen:
+                    seen.add(jid)
+                    job_ids.append(jid)
+    if not job_ids:
+        if args.json:
+            print(json.dumps({"updated": [], "failed": [], "priority": new_priority}, ensure_ascii=False, indent=2))
+        else:
+            print("No matching pending jobs found.")
+        return 1
+    updated, failed = [], []
+    for jid in job_ids:
+        res = reprioritize_pending_job(dirs, jid, new_priority)
+        if res["ok"]:
+            updated.append(res)
+        else:
+            failed.append(res)
+    if args.json:
+        print(
+            json.dumps(
+                {"priority": new_priority, "updated": updated, "failed": failed},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+    else:
+        for res in updated:
+            print(f"Updated {res['job_id']}: priority {res['old_priority']} -> {res['priority']}")
+        for res in failed:
+            print(f"Skipped {res['job_id']}: {res['reason']}", file=sys.stderr)
+    return 0 if not failed else 1
+
+
 def cmd_logs(args):
     dirs = ensure_queue_dirs(Path(args.queue_dir))
     log_path = dirs["logs"] / f"{valid_id(args.job_id)}.log"
@@ -2566,6 +2795,15 @@ def main(argv=None):
     d.add_argument("--matmul-size", type=int, default=sb.DEFAULT_MATMUL_SIZE)
     d.add_argument("--no-standby", action="store_true")
     d.add_argument("--standby-mode", choices=("steady", "wave"), default=sb.DEFAULT_STANDBY_MODE)
+    d.add_argument(
+        "--no-util-boost",
+        action="store_true",
+        help="Disable co-located compute padding for low-utilization (<50%%) managed jobs",
+    )
+    d.add_argument("--util-floor", type=int, default=sb.DEFAULT_UTIL_FLOOR, help="Trigger boost below this util%% (default 50)")
+    d.add_argument("--boost-quiet", type=int, default=sb.DEFAULT_BOOST_QUIET, help="Seconds below util-floor before boosting (default 120)")
+    d.add_argument("--boost-duty", type=float, default=sb.DEFAULT_BOOST_DUTY, help="Boost compute duty cycle 0.10..0.90 (default 0.65)")
+    d.add_argument("--boost-matmul-size", type=int, default=sb.DEFAULT_BOOST_MATMUL_SIZE, help="Boost BF16 matmul size (default 2048)")
     d.add_argument("--backend", choices=("auto", "nvidia", "xpu"), default=sb.BACKEND)
     d.add_argument(
         "--handoff-timeout",
@@ -2634,6 +2872,11 @@ def main(argv=None):
     s.add_argument(
         "--preempt", action="store_true", help="Request checkpoints from lower-priority opt-in jobs"
     )
+    s.add_argument(
+        "--no-util-boost",
+        action="store_true",
+        help="Opt out of co-located compute padding when GPU utilization stays below 50%%",
+    )
 
     ls_p = subs.add_parser("ls", help="Show nodes, running jobs, pending queue, and recent history")
     ls_p.add_argument("--json", action="store_true")
@@ -2671,6 +2914,20 @@ def main(argv=None):
     c = subs.add_parser("cancel", help="Cancel a pending or running job")
     c.add_argument("job_id")
 
+    sp = subs.add_parser(
+        "set-priority",
+        aliases=["reprioritize"],
+        help="Change priority of pending job(s) in place",
+    )
+    sp.add_argument(
+        "targets",
+        nargs="*",
+        help="Pending job_id(s), optionally followed by integer priority when -p/--priority is omitted",
+    )
+    sp.add_argument("-p", "--priority", type=int, default=None, help="New integer priority (higher runs sooner)")
+    sp.add_argument("--workflow-id", default=None, help="Update all pending jobs in this workflow_id")
+    sp.add_argument("--json", action="store_true", help="Print machine-readable JSON result")
+
     ho = subs.add_parser("handoff", help="Hand off stranded running jobs from an offline node or job_id")
     ho.add_argument("target", help="Offline node ID (e.g. N04) or running job_id")
     ho.add_argument("--clear-node", action="store_true", help="Clear pinned --node constraint when requeuing")
@@ -2707,6 +2964,11 @@ def main(argv=None):
             handoff_timeout=args.handoff_timeout,
             standby_mode=args.standby_mode,
             backend=args.backend,
+            util_boost=not args.no_util_boost,
+            util_floor=args.util_floor,
+            boost_quiet=args.boost_quiet,
+            boost_duty=args.boost_duty,
+            boost_size=args.boost_matmul_size,
         )
         return 0
     if args.subcmd == "submit":
@@ -2724,6 +2986,8 @@ def main(argv=None):
     if args.subcmd == "cancel":
         cmd_cancel(args)
         return 0
+    if args.subcmd in ("set-priority", "reprioritize"):
+        return cmd_set_priority(args)
     if args.subcmd == "handoff":
         return cmd_handoff(args)
     if args.subcmd == "prune-nodes":
@@ -2735,7 +2999,7 @@ def main(argv=None):
     if args.subcmd == "stop":
         with sb.claim("stop"):
             for _ in range(100):
-                if not sb.active("watch") and not sb.active_workers():
+                if not sb.active("watch") and not sb.active_workers() and not sb.active_boosters():
                     log("Scheduler & standby stopped.")
                     return 0
                 time.sleep(0.25)
